@@ -199,9 +199,10 @@ export function formatRerankDocument(args: {
  * or malformed/out-of-range payloads.
  *
  * When all scores fall in `[0, 1]`, candidates must clear
- * `max(minRelevanceScore, topScore * relativeMinRatio)`. Surviving items are ordered
- * by `score * (1 + 1 / (stage1Index + 1))` while preserving their raw `score`.
- * Unbounded logits bypass both probability gating and rank fusion.
+ * `max(minRelevanceScore, topScore * relativeMinRatio)`. By default, surviving items
+ * are ordered strictly by their raw reranker `score`. Pass `stage1RankBonus: true` to
+ * apply the optional reciprocal-rank bonus `score * (1 + 1 / (stage1Index + 1))` while
+ * preserving raw `score`. Unbounded logits bypass probability gating and rank fusion.
  */
 export async function rerankCandidates(args: {
   readonly query: string;
@@ -213,6 +214,11 @@ export async function rerankCandidates(args: {
   readonly relativeMinRatio?: number;
   /** Allow verifying a lone candidate (e.g. a vector-only hit susceptible to false positives). */
   readonly verifySingleCandidate?: boolean;
+  /**
+   * When `true`, weight surviving `[0, 1]` candidates by `score * (1 + 1 / (stage1Index + 1))`
+   * to favor Stage-1 rank when using noisy rerankers (default `false`).
+   */
+  readonly stage1RankBonus?: boolean;
   readonly signal?: AbortSignal;
   readonly fetchImpl?: typeof fetch;
 }): Promise<RerankResult> {
@@ -351,14 +357,18 @@ export async function rerankCandidates(args: {
     const cutoff = Math.max(minScore, topScore * relativeRatio);
     const kept = scored.filter((item) => item.score >= cutoff);
 
-    // Apply the reciprocal-rank bonus only to survivors so it never revives
-    // rejected items or alters abstention, confidence, or reported scores.
-    const priority = (item: RerankOrderedItem): number =>
-      item.score * (1 + 1 / (item.index + 1));
-    kept.sort(
-      (a, b) =>
-        priority(b) - priority(a) || b.score - a.score || a.index - b.index,
-    );
+    if (args.stage1RankBonus === true) {
+      // Optional reciprocal-rank bonus only among survivors so it never revives
+      // rejected items or alters abstention, confidence, or reported scores.
+      const priority = (item: RerankOrderedItem): number =>
+        item.score * (1 + 1 / (item.index + 1));
+      kept.sort(
+        (a, b) =>
+          priority(b) - priority(a) || b.score - a.score || a.index - b.index,
+      );
+    } else {
+      kept.sort((a, b) => b.score - a.score || a.index - b.index);
+    }
 
     const filteredOutCount = scored.length - kept.length;
     const abstained = kept.length === 0;

@@ -4,6 +4,14 @@
   "description": "Zero-dependency TypeScript hybrid retrieval engine for Chinese and bilingual text: Okapi BM25F, robust median/MAD vector gating, O(N) difference-array KWIC snippets, and fail-open rerank fusion.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rillnn40-del/zh-bm25f-hybrid.git"
+  },
+  "homepage": "https://github.com/rillnn40-del/zh-bm25f-hybrid#readme",
+  "bugs": {
+    "url": "https://github.com/rillnn40-del/zh-bm25f-hybrid/issues"
+  },
   "engines": {
     "node": ">=22.18.0"
   },

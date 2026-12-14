@@ -168,3 +168,36 @@ test("scorePlainDocumentsBm25 ranks primary matches above context-only matches",
   assert.equal(hits[1]?.id, "m2");
   assert.equal(hits[1]?.matchedPrimary, false);
 });
+
+test("indexes glossary entries with empty/omitted content while skipping all-empty documents", () => {
+  const index = buildHybridIndex([
+    {
+      id: "glossary-1",
+      title: "星穹观象台",
+      aliases: ["观象台"],
+      content: "",
+    },
+    {
+      id: "glossary-2",
+      aliases: ["旧港口钟楼"],
+    },
+    {
+      id: "empty-doc",
+      title: "   ",
+      aliases: ["", "/^regex-only$/"],
+      summary: "   ",
+      content: "   ",
+    },
+  ]);
+
+  assert.equal(index.docCount, 2);
+  // HybridIndex must remain an opaque handle without leaking internal tables.
+  assert.deepEqual(Object.keys(index).sort(), ["docCount", "includeZhSubgrams"]);
+
+  const hitByAlias = searchHybridIndex(index, { queryText: "观象台" });
+  assert.equal(hitByAlias.hits[0]?.id, "glossary-1");
+  assert.equal(hitByAlias.hits[0]?.kwicSnippet, "");
+
+  const hitByOnlyAlias = searchHybridIndex(index, { queryText: "旧港口钟楼" });
+  assert.equal(hitByOnlyAlias.hits[0]?.id, "glossary-2");
+});

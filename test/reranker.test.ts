@@ -32,15 +32,15 @@ test("formatRerankDocument falls back to opening body when KWIC is empty (vector
   );
 });
 
-test("applies unit-interval absolute/relative cutoff and survivor rank fusion without mutating raw scores", async () => {
+test("applies unit-interval cutoff and preserves raw reranker order by default, with opt-in stage1RankBonus", async () => {
   const mockFetch: typeof fetch = async (_input, init) => {
     const parsed = JSON.parse(String(init?.body)) as { top_n: number };
     assert.equal(parsed.top_n, 3);
     return new Response(
       JSON.stringify({
         results: [
-          { index: 0, relevance_score: 0.6 }, // priority = 0.6 * (1 + 1/1) = 1.20
-          { index: 1, relevance_score: 0.72 }, // priority = 0.72 * (1 + 1/2) = 1.08
+          { index: 0, relevance_score: 0.6 }, // with bonus: 0.6 * (1 + 1/1) = 1.20
+          { index: 1, relevance_score: 0.72 }, // with bonus: 0.72 * (1 + 1/2) = 1.08
           { index: 2, relevance_score: 0.12 }, // filtered (< max(0.15, 0.72 * 0.28 = 0.2016))
         ],
       }),
@@ -48,7 +48,7 @@ test("applies unit-interval absolute/relative cutoff and survivor rank fusion wi
     );
   };
 
-  const res = await rerankCandidates({
+  const baseArgs = {
     query: "雾港棱镜",
     candidates: [
       { id: "c0", text: "候选零" },
@@ -58,14 +58,31 @@ test("applies unit-interval absolute/relative cutoff and survivor rank fusion wi
     topN: 3,
     endpoint: { baseUrl: "https://rerank.example.test/v1", model: "rerank-v1" },
     fetchImpl: mockFetch,
-  });
+  };
 
-  assert.equal(res.applied, true);
-  assert.equal(res.abstained, false);
-  assert.equal(res.lowConfidence, false);
-  assert.equal(res.filteredOutCount, 1);
+  // Default: trust reranker's own score ordering among survivors.
+  const defaultRes = await rerankCandidates(baseArgs);
+  assert.equal(defaultRes.applied, true);
+  assert.equal(defaultRes.abstained, false);
+  assert.equal(defaultRes.lowConfidence, false);
+  assert.equal(defaultRes.filteredOutCount, 1);
   assert.deepEqual(
-    res.items.map((item) => [item.id, item.score]),
+    defaultRes.items.map((item) => [item.id, item.score]),
+    [
+      ["c1", 0.72],
+      ["c0", 0.6],
+    ],
+  );
+
+  // Opt-in stage1RankBonus: favor Stage-1 rank among survivors without mutating raw scores.
+  const fusedRes = await rerankCandidates({
+    ...baseArgs,
+    stage1RankBonus: true,
+  });
+  assert.equal(fusedRes.applied, true);
+  assert.equal(fusedRes.filteredOutCount, 1);
+  assert.deepEqual(
+    fusedRes.items.map((item) => [item.id, item.score]),
     [
       ["c0", 0.6],
       ["c1", 0.72],

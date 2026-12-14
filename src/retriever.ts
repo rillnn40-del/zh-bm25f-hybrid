@@ -61,15 +61,37 @@ interface Bm25Field {
   totalLength: number;
 }
 
+declare const hybridIndexBrand: unique symbol;
+
+interface InternalHybridIndex<TMeta> {
+  readonly docCount: number;
+  readonly includeZhSubgrams: boolean;
+  readonly _docs: readonly IndexedDocMeta<TMeta>[];
+  readonly _df: ReadonlyMap<string, number>;
+  readonly _fields: readonly Bm25Field[];
+}
+
+const INDEX_INTERNALS = new WeakMap<object, InternalHybridIndex<unknown>>();
+
+/**
+ * Opaque, immutable in-memory inverted BM25F index returned by `buildHybridIndex`.
+ */
 export interface HybridIndex<TMeta = unknown> {
   readonly docCount: number;
   readonly includeZhSubgrams: boolean;
-  /** @internal */
-  readonly _docs: readonly IndexedDocMeta<TMeta>[];
-  /** @internal */
-  readonly _df: ReadonlyMap<string, number>;
-  /** @internal */
-  readonly _fields: readonly Bm25Field[];
+  readonly [hybridIndexBrand]?: (meta: TMeta) => TMeta;
+}
+
+function unwrapIndex<TMeta>(
+  index: HybridIndex<TMeta>,
+): InternalHybridIndex<TMeta> {
+  const internal = INDEX_INTERNALS.get(index);
+  if (!internal) {
+    throw new TypeError(
+      "Invalid HybridIndex handle; create it via buildHybridIndex().",
+    );
+  }
+  return internal as InternalHybridIndex<TMeta>;
 }
 
 function smoothedIdf(docCount: number, docFreq: number): number {
@@ -154,17 +176,22 @@ export function buildHybridIndex<TMeta = unknown>(
   const seenDocTerms = new Set<string>();
 
   for (const doc of documents) {
-    const content = doc.content.trim();
-    if (content.length === 0) {
+    const rawTitle = doc.title?.trim() ?? "";
+    const validAliases = (doc.aliases ?? [])
+      .map((raw) => raw.trim())
+      .filter((trimmed) => trimmed.length > 0 && !(skipSlashPrefixed && trimmed.startsWith("/")));
+    const summary = doc.summary?.trim() ?? "";
+    const content = doc.content?.trim() ?? "";
+    if (
+      rawTitle.length === 0 &&
+      validAliases.length === 0 &&
+      summary.length === 0 &&
+      content.length === 0
+    ) {
       continue;
     }
-    const title = doc.title?.trim() || doc.aliases?.[0]?.trim() || doc.id;
-    const aliases = buildDeduplicatedAliasText(
-      title,
-      doc.aliases,
-      skipSlashPrefixed,
-    );
-    const summary = doc.summary?.trim() ?? "";
+    const title = rawTitle || validAliases[0] || doc.id;
+    const aliases = buildDeduplicatedAliasText(title, validAliases, false);
 
     seenDocTerms.clear();
     indexField(titleField, title, includeZhSubgrams, tf, seenDocTerms);
@@ -190,13 +217,18 @@ export function buildHybridIndex<TMeta = unknown>(
     });
   }
 
-  return {
+  const handle: HybridIndex<TMeta> = Object.freeze({
+    docCount: docs.length,
+    includeZhSubgrams,
+  });
+  INDEX_INTERNALS.set(handle, {
     docCount: docs.length,
     includeZhSubgrams,
     _docs: docs,
     _df: df,
     _fields: [titleField, aliasField, summaryField, bodyField],
-  };
+  });
+  return handle;
 }
 
 function accumulateWeightedFieldTf(
@@ -509,6 +541,7 @@ export function searchHybridIndex<TMeta = unknown>(
   index: HybridIndex<TMeta>,
   options: HybridSearchOptions,
 ): HybridSearchResult<TMeta> {
+  const internal = unwrapIndex(index);
   const cleanQuery = options.queryText.trim();
   const mustIncludeTerms = normalizeMustIncludeTerms(options.mustInclude);
   if (cleanQuery.length === 0 && mustIncludeTerms.length === 0) {
@@ -550,13 +583,13 @@ export function searchHybridIndex<TMeta = unknown>(
   const kwicWindowChars = options.kwicWindowChars ?? DEFAULT_KWIC_WINDOW_CHARS;
 
   const isEligible = (docIdx: number): boolean => {
-    const id = index._docs[docIdx]!.document.id;
+    const id = internal._docs[docIdx]!.document.id;
     return !options.excludeIds?.has(id);
   };
 
   const { tokens: queryTokens, unitCount } = tokenizeQueryInternal(
     cleanQuery,
-    index.includeZhSubgrams,
+    internal.includeZhSubgrams,
   );
   const {
     scores: bm25Scores,
@@ -564,7 +597,7 @@ export function searchHybridIndex<TMeta = unknown>(
     wordDocIds,
     subgramDocIds,
     termIdfs,
-  } = computeBm25fScores(index, queryTokens, unitCount, isEligible);
+  } = computeBm25fScores(internal, queryTokens, unitCount, isEligible);
 
   const cosines = new Map<number, number>();
   const allSims: number[] = [];
@@ -572,12 +605,12 @@ export function searchHybridIndex<TMeta = unknown>(
   const qEmb = options.queryEmbedding;
   if (qEmb && qEmb.vector.length > 0) {
     const queryVec = toFloat32Array(qEmb.vector);
-    for (let docIdx = 0; docIdx < index.docCount; docIdx += 1) {
+    for (let docIdx = 0; docIdx < internal.docCount; docIdx += 1) {
       if (!isEligible(docIdx)) {
         continue;
       }
       const vec = resolveDocVector(
-        index._docs[docIdx]!,
+        internal._docs[docIdx]!,
         qEmb.model,
         queryVec.length,
         options.vectorMap,
@@ -642,8 +675,8 @@ export function searchHybridIndex<TMeta = unknown>(
     b[1] !== a[1]
       ? b[1] - a[1]
       : compareCodePoints(
-          index._docs[a[0]]!.document.id,
-          index._docs[b[0]]!.document.id,
+          internal._docs[a[0]]!.document.id,
+          internal._docs[b[0]]!.document.id,
         );
 
   const qualifiesLexically = (docIdx: number): boolean =>
@@ -691,7 +724,7 @@ export function searchHybridIndex<TMeta = unknown>(
       ) {
         continue;
       }
-      if (docMatchesAllTerms(index._docs[docIdx]!, normMustTerms)) {
+      if (docMatchesAllTerms(internal._docs[docIdx]!, normMustTerms)) {
         strictDocIds.add(docIdx);
       }
     }
@@ -751,14 +784,14 @@ export function searchHybridIndex<TMeta = unknown>(
       return cosB - cosA;
     }
     return compareCodePoints(
-      index._docs[a]!.document.id,
-      index._docs[b]!.document.id,
+      internal._docs[a]!.document.id,
+      internal._docs[b]!.document.id,
     );
   });
 
   const hits: HybridSearchHit<TMeta>[] = [];
   for (const docIdx of orderedDocIds.slice(0, limit)) {
-    const doc = index._docs[docIdx]!;
+    const doc = internal._docs[docIdx]!;
     hits.push({
       id: doc.document.id,
       document: doc.document,
@@ -769,7 +802,7 @@ export function searchHybridIndex<TMeta = unknown>(
       matchedSubgram: subgramDocIds.has(docIdx),
       cosine: cosines.get(docIdx) ?? null,
       kwicSnippet: buildKwicSnippet(
-        doc.document.content,
+        doc.document.content ?? "",
         termIdfs,
         mustIncludeTerms,
         kwicWindowChars,

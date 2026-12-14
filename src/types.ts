@@ -7,7 +7,7 @@ export interface SearchDocument<TMeta = unknown> {
   readonly title?: string;
   readonly aliases?: readonly string[];
   readonly summary?: string;
-  readonly content: string;
+  readonly content?: string;
   /** Optional dense embedding vector (`Float32Array` or numeric array). */
   readonly embedding?: Float32Array | readonly number[];
   /** Optional model identifier associated with `embedding`. */
