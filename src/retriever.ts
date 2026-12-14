@@ -19,8 +19,8 @@ import type {
 } from "./types.ts";
 import {
   compareCodePoints,
-  cosineSimilarity,
   normalizeText,
+  scoreDocumentVectors,
   toFloat32Array,
 } from "./utils.ts";
 
@@ -31,6 +31,11 @@ export const DEFAULT_CONVEX_VECTOR_ALPHA = 0.2;
 export const DEFAULT_ACTIVE_VECTOR_ONLY_MIN_COSINE = 0.38;
 export const DEFAULT_ACTIVE_VECTOR_ONLY_MIN_Z_SCORE = 2.5;
 export const DEFAULT_PASSIVE_VECTOR_ONLY_MIN_Z_SCORE = 2.85;
+
+const MAX_ADAPTIVE_ALPHA = 0.9;
+const ADAPTIVE_COSINE_FLOOR = 0.2;
+const FULL_VECTOR_SPAN = 0.5;
+const CLEAR_LEXICAL_LEAD = 0.25;
 
 const BM25F_K1 = 1.2;
 const METADATA_WEIGHT = 2;
@@ -45,6 +50,7 @@ interface IndexedDocMeta<TMeta> {
   readonly document: SearchDocument<TMeta>;
   readonly normTitle: string;
   readonly normAliases: string;
+  readonly names: readonly string[];
   readonly normSummary: string;
   readonly normContent: string;
   readonly embedding: Float32Array | null;
@@ -144,7 +150,7 @@ function indexDocument(
 function normalizeAliases(
   normTitle: string,
   validAliases: readonly string[],
-): string {
+): string[] {
   const seen = new Set([normTitle.trim()]);
   const values: string[] = [];
   for (const alias of validAliases) {
@@ -155,8 +161,7 @@ function normalizeAliases(
     seen.add(norm);
     values.push(norm);
   }
-  // Separate distinct aliases with newlines so cross-alias non-Han phrase pairs never form.
-  return values.join("\n");
+  return values;
 }
 
 /**
@@ -197,8 +202,14 @@ export function buildHybridIndex<TMeta = unknown>(
     ) {
       continue;
     }
-    const normTitle = normalizeText(rawTitle || validAliases[0] || doc.id);
-    const normAliases = normalizeAliases(normTitle, validAliases);
+    const name = rawTitle || validAliases[0];
+    const normTitle = normalizeText(name || doc.id);
+    const names = normalizeAliases(normTitle, validAliases);
+    // Keep alias boundaries for exact comparisons, even for multiline names.
+    const normAliases = names.join("\n");
+    if (name) {
+      names.push(normTitle);
+    }
     const normSummary = normalizeText(summary);
     const normContent = normalizeText(content);
     indexDocument(
@@ -210,6 +221,7 @@ export function buildHybridIndex<TMeta = unknown>(
 
     docs.push({
       document: doc,
+      names,
       normTitle,
       normAliases,
       normSummary,
@@ -345,19 +357,22 @@ function computeMedianSorted(sorted: Float64Array): number {
  */
 function computeRobustCosineStats(
   values: readonly number[],
-): { center: number; scale: number } | null {
+  poolSize: number,
+): { center: number; scale: number; poolFloor: number } | null {
   const n = values.length;
   if (n < MIN_CORPUS_FOR_STATS) {
     return null;
   }
   const sorted = Float64Array.from(values).sort();
+  // Reuse this sort to find the exact top-k boundary before converting to MAD.
+  const poolFloor = sorted[n - poolSize] ?? -Infinity;
   const median = computeMedianSorted(sorted);
   for (let i = 0; i < n; i += 1) {
     sorted[i] = Math.abs(sorted[i]! - median);
   }
   const madSigma = MAD_TO_SIGMA * computeMedianSorted(sorted.sort());
   if (madSigma > SCORE_EPSILON) {
-    return { center: median, scale: madSigma };
+    return { center: median, scale: madSigma, poolFloor };
   }
   let meanAcc = 0;
   let m2Acc = 0;
@@ -368,7 +383,7 @@ function computeRobustCosineStats(
     m2Acc += delta * (v - meanAcc);
   }
   const std = Math.sqrt(Math.max(0, m2Acc / n));
-  return { center: meanAcc, scale: std };
+  return { center: meanAcc, scale: std, poolFloor };
 }
 
 function resolveDocVector<TMeta>(
@@ -435,6 +450,15 @@ function normalizeDbsf(
   return out;
 }
 
+function adaptiveVectorWeight(span: number, lexicalLead: number): number {
+  // Discount the semantic channel only when the cosine tail is narrow AND
+  // the lexical winner is isolated. Squaring keeps the transition gradual.
+  const uncertainty = Math.min(1, Math.max(0, 2 * (1 - span / FULL_VECTOR_SPAN)));
+  const separation = Math.min(1, lexicalLead / CLEAR_LEXICAL_LEAD);
+  return MAX_ADAPTIVE_ALPHA -
+    (MAX_ADAPTIVE_ALPHA - DEFAULT_CONVEX_VECTOR_ALPHA) * uncertainty ** 2 * separation;
+}
+
 function fuseChannelCandidates(args: {
   readonly bm25Top: ReadonlyArray<readonly [number, number]>;
   readonly vecTop: ReadonlyArray<readonly [number, number]>;
@@ -445,6 +469,8 @@ function fuseChannelCandidates(args: {
   readonly strategy: FusionStrategy;
   readonly rrfK: number;
   readonly convexVectorAlpha: number;
+  readonly adaptive: boolean;
+  readonly exactNames: ReadonlySet<number>;
 }): Map<number, number> {
   const fused = new Map<number, number>();
   if (args.strategy === "rrf") {
@@ -479,7 +505,11 @@ function fuseChannelCandidates(args: {
       args.vecTop.length > 0 ? args.vecTop[0]![1] : Number.NEGATIVE_INFINITY;
     const vecSpan = maxVec - vecFloor;
     const hasVec = args.vecTop.length > 0 && vecSpan > SCORE_EPSILON;
-    const alpha = hasLex && hasVec ? args.convexVectorAlpha : hasVec ? 1 : 0;
+    const lexicalLead = hasLex ? 1 - (args.bm25Top[1]?.[1] ?? 0) / maxLex : 0;
+    const weight = args.adaptive
+      ? adaptiveVectorWeight(vecSpan, lexicalLead)
+      : args.convexVectorAlpha;
+    const alpha = hasLex && hasVec ? weight : hasVec ? 1 : 0;
 
     for (const docIdx of args.candidateDocIds) {
       const rawLex = args.bm25Scores.get(docIdx) ?? 0;
@@ -489,7 +519,12 @@ function fuseChannelCandidates(args: {
         hasVec && rawCos !== undefined
           ? Math.min(1, Math.max(0, rawCos - vecFloor) / vecSpan)
           : 0;
-      fused.set(docIdx, alpha * sVec + (1 - alpha) * sLex);
+      const lexical = args.adaptive && hasVec ? sLex * sLex : sLex;
+      const score = alpha * sVec + (1 - alpha) * lexical;
+      // Keep exact names in a separate score band without changing the order
+      // among multiple records sharing the same name.
+      const band = args.exactNames.has(docIdx) ? 2 : 0;
+      fused.set(docIdx, !hasVec || args.exactNames.size === 0 ? score : (score + band) / 3);
     }
     return fused;
   }
@@ -594,11 +629,13 @@ export function searchHybridIndex<TMeta = unknown>(
   } = computeBm25fScores(internal, queryTokens, unitCount, isEligible);
 
   const cosines = new Map<number, number>();
-  const allSims: number[] = [];
+  let allSims: number[] = [];
   let topCosine: number | null = null;
   const qEmb = options.queryEmbedding;
   if (qEmb && qEmb.vector.length > 0) {
     const queryVec = toFloat32Array(qEmb.vector);
+    const docIds: number[] = [];
+    const vectors: Float32Array[] = [];
     for (let docIdx = 0; docIdx < internal.docCount; docIdx += 1) {
       if (!isEligible(docIdx)) {
         continue;
@@ -613,19 +650,32 @@ export function searchHybridIndex<TMeta = unknown>(
       if (!vec) {
         continue;
       }
-      const sim = cosineSimilarity(queryVec, vec);
-      if (!Number.isFinite(sim)) {
-        continue;
-      }
-      allSims.push(sim);
-      cosines.set(docIdx, sim);
+      docIds.push(docIdx);
+      vectors.push(vec);
+    }
+    allSims = scoreDocumentVectors(queryVec, vectors);
+    for (let i = 0; i < allSims.length; i += 1) {
+      const sim = allSims[i]!;
+      cosines.set(docIds[i]!, sim);
       if (topCosine === null || sim > topCosine) {
         topCosine = sim;
       }
     }
   }
 
-  const robustStats = computeRobustCosineStats(allSims);
+  const robustStats = computeRobustCosineStats(allSims, poolSize);
+  const adaptive =
+    strategy === "rsf" &&
+    lexicalMode === "hybrid" &&
+    options.convexVectorAlpha === undefined &&
+    cosines.size > 0;
+  const useAdaptiveFloor =
+    adaptive &&
+    options.minVectorOnlyCosine === undefined &&
+    options.minVectorOnlyZScore === undefined &&
+    robustStats !== null &&
+    robustStats.scale > SCORE_EPSILON;
+  const cosineFloor = useAdaptiveFloor ? ADAPTIVE_COSINE_FLOOR : minVectorOnlyCosine;
   const defaultZ =
     lexicalMode === "hybrid"
       ? DEFAULT_ACTIVE_VECTOR_ONLY_MIN_Z_SCORE
@@ -638,10 +688,10 @@ export function searchHybridIndex<TMeta = unknown>(
     robustStats !== null &&
     robustStats.scale > SCORE_EPSILON
       ? Math.max(
-          minVectorOnlyCosine,
+          cosineFloor,
           robustStats.center + effectiveZ * robustStats.scale,
         )
-      : minVectorOnlyCosine;
+      : cosineFloor;
 
   if (lexicalMode === "rerank_only") {
     for (const [docIdx, sim] of cosines) {
@@ -677,14 +727,27 @@ export function searchHybridIndex<TMeta = unknown>(
     strongDocIds.has(docIdx) ||
     (cosines.get(docIdx) ?? -Infinity) >= effectiveVectorOnlyMinCosine;
 
+  // A vector match must not consume a lexical pool slot. Weak lexical evidence
+  // still contributes to fusion after admission through the vector channel.
   const bm25Entries = Array.from(bm25Scores.entries()).filter(
     ([docIdx, score]) =>
       score > 0 &&
-      qualifiesLexically(docIdx) &&
-      (lexicalMode !== "rerank_only" || cosines.has(docIdx)),
+      (lexicalMode === "rerank_only" ? cosines.has(docIdx) : strongDocIds.has(docIdx)),
   );
   bm25Entries.sort(sortDescByScore);
-  const vecEntries = Array.from(cosines.entries());
+  // mustInclude may select a document outside the normal pool. Keep all such
+  // scores. Otherwise only ties at or above the known boundary need sorting.
+  const poolFloor = mustIncludeTerms.length ? -Infinity : robustStats?.poolFloor ?? -Infinity;
+  const vecEntries: Array<[number, number]> = [];
+  let vectorHitCount = 0;
+  for (const [docIdx, sim] of cosines) {
+    if (sim >= effectiveVectorOnlyMinCosine) {
+      vectorHitCount += 1;
+    }
+    if (sim >= poolFloor) {
+      vecEntries.push([docIdx, sim]);
+    }
+  }
   vecEntries.sort(sortDescByScore);
 
   const bm25Top = bm25Entries.slice(0, poolSize);
@@ -727,9 +790,6 @@ export function searchHybridIndex<TMeta = unknown>(
 
   const activeDocIds =
     mustIncludeStatus === "matched" ? strictDocIds : candidateDocIds;
-  const vectorHitCount = vecEntries.filter(
-    ([, s]) => s >= effectiveVectorOnlyMinCosine,
-  ).length;
   if (activeDocIds.size === 0) {
     return {
       hits: [],
@@ -751,6 +811,15 @@ export function searchHybridIndex<TMeta = unknown>(
       ? vecEntries.filter(([docIdx]) => strictDocIds.has(docIdx))
       : vecTop.filter(([docIdx]) => candidateDocIds.has(docIdx));
 
+  const exactNames = new Set<number>();
+  if (adaptive && cleanQuery.length > 0) {
+    const name = normalizeText(cleanQuery);
+    for (const docIdx of activeDocIds) {
+      if (internal._docs[docIdx]!.names.includes(name)) {
+        exactNames.add(docIdx);
+      }
+    }
+  }
   const fusedScores = fuseChannelCandidates({
     bm25Top: bm25Pool,
     vecTop: vecPool,
@@ -761,6 +830,8 @@ export function searchHybridIndex<TMeta = unknown>(
     strategy,
     rrfK,
     convexVectorAlpha,
+    adaptive,
+    exactNames,
   });
 
   const orderedDocIds = Array.from(activeDocIds).toSorted((a, b) => {

@@ -8,6 +8,7 @@
  */
 
 import { prepareCmrc } from "./cmrc.ts";
+import { prepareOov } from "./oov.ts";
 import { prepareSealed } from "./sealed.ts";
 
 function hasFlag(name: string): boolean {
@@ -28,6 +29,12 @@ async function main(): Promise<number> {
       console.log(`  ${result.aliasNote}`);
     }
   }
+
+  const oov = await prepareOov({ includeGlossary: !hasFlag("--no-alias") });
+  console.log(
+    `[oov] docs=${oov.docs} queries=${oov.queries} avgDocChars=${oov.avgDocChars.toFixed(1)} buckets=${JSON.stringify(oov.buckets)}`,
+  );
+  console.log(`  ${oov.glossaryNote}`);
 
   const sealed = await prepareSealed({ force: hasFlag("--force-sealed") });
   console.log(

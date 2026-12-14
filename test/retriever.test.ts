@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildHybridIndex,
+  cosineSimilarity,
   scorePlainDocumentsBm25,
   searchDocuments,
   searchHybridIndex,
@@ -285,4 +286,170 @@ test("keeps weight-only coverage for a small glossary with a shared name", () =>
   }));
   const result = searchDocuments(docs, { queryText: "灯塔 孤星" });
   assert.equal(result.bm25HitCount, docs.length);
+});
+
+test("matches scalar cosine exactly across partial batches and mutable external vectors", () => {
+  const vectors = [
+    [0, 0, 0], [1, 2, 3], [3, 2, 1], [0, -2, 1], [NaN, 1, 0],
+    [0, 0, 1e-9], [4, 1, 7], [1, 1, 1], [-1, -1, -1],
+  ].map((v) => Float32Array.from(v));
+  const index = buildHybridIndex(vectors.map((embedding, i) => ({
+    id: String(i), title: "harbor", embedding, embeddingModel: "test",
+  })));
+  const vector = Float32Array.of(0.25, -0.75, 1);
+  const override = Float32Array.of(0, 0, 1);
+  const vectorMap = new Map([["1", override], ["2", Float32Array.of(1)]]);
+  for (const model of ["test", "other", "test"]) {
+    const result = searchHybridIndex(index, {
+      queryText: "harbor",
+      queryEmbedding: { model: "test", vector },
+      vectorMap,
+      vectorMapModel: model,
+    });
+    assert.equal(result.hits.length, vectors.length);
+    for (const hit of result.hits) {
+      const expected = model === "test" && hit.id === "1" ? override : vectors[+hit.id]!;
+      assert.equal(hit.cosine, cosineSimilarity(vector, expected));
+    }
+    override.set([2, 0, 2]);
+  }
+});
+
+test("skips missing, excluded and mismatched vectors without shifting document ids", () => {
+  const index = buildHybridIndex([
+    { id: "excluded", title: "east", embedding: [1, 0] },
+    { id: "wrong-model", title: "west", embedding: [1, 0], embeddingModel: "old" },
+    { id: "wrong-dim", title: "north", embedding: [1] },
+    { id: "empty", title: "empty" },
+    { id: "match", title: "south", embedding: [1, 1] },
+  ]);
+  const options = {
+    queryText: "unknown", excludeIds: new Set(["excluded"]), lexicalMode: "rerank_only",
+    queryEmbedding: { model: "new", vector: [1, 0] },
+  } as const;
+  const result = searchHybridIndex(index, options);
+  assert.deepEqual(result.hits.map((hit) => hit.id), ["match"]);
+  assert.equal(result.topCosine, 1 / Math.sqrt(2));
+  assert.deepEqual(searchHybridIndex(index, {
+    ...options, queryEmbedding: { vector: [0, 0] },
+  }).hits, []);
+});
+
+test("reserves lexical slots for strong matches independently of vector admission", () => {
+  const index = buildHybridIndex([
+    { id: "semantic", title: "foreign", embedding: [1, 0] },
+    { id: "weak", title: "的 的 的 的 的 的", embedding: [0.8, 0.6] },
+    { id: "strong", title: "港口", embedding: [0, 1] },
+  ]);
+  const result = searchHybridIndex(index, {
+    queryText: "港口的", queryEmbedding: { vector: [1, 0] },
+    candidatePoolSize: 1, limit: 1, convexVectorAlpha: 0,
+  });
+  assert.equal(result.bm25HitCount, 1);
+  assert.equal(result.hits[0]?.id, "strong");
+});
+
+test("adaptive fusion protects a complete normalized alias, while explicit alpha stays linear", () => {
+  const index = buildHybridIndex([
+    { id: "alias", title: "城楼", aliases: ["east", "Ｎｏｒｔｈ"], embedding: [0, 1] },
+    { id: "body", title: "gate", content: "north ".repeat(16), embedding: [1, 0] },
+  ]);
+  const opts = { queryText: "North", queryEmbedding: { vector: [1, 0] } };
+  const hits = searchHybridIndex(index, opts).hits;
+  assert.equal(hits[0]?.id, "alias");
+  assert.ok(hits[0]!.score > hits[1]!.score);
+  assert.ok(hits.every((h) => h.score >= 0 && h.score <= 1));
+  assert.equal(searchHybridIndex(index, { ...opts, convexVectorAlpha: 1 }).hits[0]?.id, "body");
+  assert.equal(searchHybridIndex(index, { ...opts, excludeIds: new Set(["alias"]) }).hits[0]?.id, "body");
+});
+
+test("an isolated semantic leader beats a body mention without defeating explicit vector floors", () => {
+  const index = buildHybridIndex([
+    { id: "mention", content: "harbor harbor", embedding: [0, 1] },
+    { id: "semantic", content: "dock", embedding: [1, 0] },
+  ]);
+  const opts = { queryText: "harbor", queryEmbedding: { vector: [1, 0] } };
+  assert.equal(searchHybridIndex(index, opts).hits[0]?.id, "semantic");
+  const fixed = searchHybridIndex(index, { ...opts, convexVectorAlpha: 0.2 });
+  assert.deepEqual(fixed.hits.map((h) => h.score), [0.8, 0.2]);
+  const lexical = searchHybridIndex(index, { ...opts, minVectorOnlyCosine: 1.1 });
+  assert.deepEqual(lexical.hits.map((h) => h.id), ["mention"]);
+  assert.equal(lexical.hits[0]?.score, 1);
+});
+
+test("a missing semantic signal leaves lexical order intact, including an exact name", () => {
+  const idx = buildHybridIndex([
+    { id: "a", content: "north ".repeat(20), embedding: [0, 0] },
+    { id: "b", title: "north", embedding: [0, 0] },
+  ]);
+  const opts = { queryText: "north" };
+  const ranking = (queryEmbedding?: { vector: number[] }) =>
+    searchHybridIndex(idx, { ...opts, queryEmbedding }).hits.map((h) => [h.id, h.score]);
+  assert.deepEqual(ranking({ vector: [1, 0] }), ranking());
+});
+
+test("exact names exclude fallback ids and fragments of multiline aliases", () => {
+  const docs = [
+    { id: "north", aliases: ["/ignored"], content: "elsewhere", embedding: [0, 1] },
+    { id: "fragment", aliases: ["south", "north\nharbor"], embedding: [0, 1] },
+    { id: "target", content: "destination", embedding: [1, 0] },
+  ];
+  assert.equal(searchDocuments(docs, {
+    queryText: "north", queryEmbedding: { vector: [1, 0] },
+  }).hits[0]?.id, "target");
+});
+
+test("vector cutoff retains boundary ties and mustInclude can recover a document outside the pool", () => {
+  const docs = Array.from({ length: 25 }, (_, i) => ({
+    id: String(25 - i).padStart(2, "0"),
+    title: i === 0 ? "needle" : "other",
+    embedding: i === 0 ? [1, 1] : [1, 0],
+  }));
+  const index = buildHybridIndex(docs);
+  const opts = {
+    queryText: "missing", queryEmbedding: { vector: [1, 0] },
+    limit: 2, candidatePoolSize: 2, minVectorOnlyZScore: null,
+  };
+  const result = searchHybridIndex(index, opts);
+  assert.equal(result.vectorHitCount, docs.length);
+  assert.deepEqual(result.hits.map((h) => h.id), ["01", "02"]);
+  const strict = searchHybridIndex(index, { ...opts, mustInclude: ["needle"] });
+  assert.equal(strict.mustIncludeStatus, "matched");
+  assert.deepEqual(strict.hits.map((h) => h.id), ["25"]);
+});
+
+test("the lower adaptive floor requires a measurable background and respects caller overrides", () => {
+  const docs = Array.from({ length: 21 }, (_, i) => {
+    const sim = i === 20 ? 0.32 : i / 200;
+    return { id: String(i), title: "background", embedding: [sim, Math.sqrt(1 - sim * sim)] };
+  });
+  const index = buildHybridIndex(docs);
+  const opts = { queryText: "unrelated", queryEmbedding: { vector: [1, 0] } };
+  assert.deepEqual(searchHybridIndex(index, opts).hits.map((h) => h.id), ["20"]);
+  for (const fixed of [
+    { minVectorOnlyCosine: 0.38 },
+    { minVectorOnlyZScore: null },
+    { convexVectorAlpha: 0.2 },
+    { lexicalMode: "rerank_only" as const },
+    { strategy: "rrf" as const },
+    { strategy: "dbsf" as const },
+  ]) {
+    assert.deepEqual(searchHybridIndex(index, { ...opts, ...fixed }).hits, []);
+  }
+  assert.deepEqual(searchDocuments(docs.slice(-4), opts).hits, []);
+  const flat = docs.map((doc) => ({ ...doc, embedding: [1, 3] }));
+  assert.deepEqual(searchDocuments(flat, opts).hits, []);
+});
+
+test("narrow semantic spread lets a decisive lexical result outrank a weak vector leader", () => {
+  const index = buildHybridIndex([
+    { id: "lex", title: "dock", content: "harbor", embedding: [0, 1] },
+    { id: "sem", title: "ship", embedding: [0.25, Math.sqrt(1 - 0.25 ** 2)] },
+  ]);
+  const opts = {
+    queryText: "harbor", queryEmbedding: { vector: [1, 0] }, minVectorOnlyCosine: 0.2,
+  };
+  const result = searchHybridIndex(index, opts);
+  assert.deepEqual(result.hits.map((hit) => hit.id), ["lex", "sem"]);
+  assert.ok(Math.abs(result.hits[0]!.score - 0.8) < 1e-6);
 });

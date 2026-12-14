@@ -18,12 +18,22 @@ export interface CorpusDoc {
 /**
  * Query buckets.
  *
- * - `qa`       — CMRC 2018 (reading-comprehension questions).
- * - `web_qa`   — T2Retrieval (real web search queries).
- * - `alias`    — Wikidata-derived alias→entry queries (dev only, optional).
- * - `negative` — the query's relevant documents were deleted from the corpus.
+ * - `qa`             — CMRC 2018 (reading-comprehension questions).
+ * - `web_qa`         — T2Retrieval / DuRetrieval (real web search queries).
+ * - `alias`          — Wikidata-derived alias→entry queries (dev only, optional).
+ * - `video_oov`      — VideoRetrieval (transliterated/fictional/title OOV entities).
+ * - `ecom_bilingual` — EcomRetrieval (unspaced compound + mixed Chinese/ASCII/model tokens).
+ * - `glossary_alias` — Empty-content bilingual glossary entries (title/aliases/summary only).
+ * - `negative`       — the query's relevant documents were deleted from the corpus.
  */
-export type QueryBucket = "qa" | "web_qa" | "alias" | "negative";
+export type QueryBucket =
+  | "qa"
+  | "web_qa"
+  | "alias"
+  | "video_oov"
+  | "ecom_bilingual"
+  | "glossary_alias"
+  | "negative";
 
 export interface QueryRecord {
   readonly id: string;
@@ -33,7 +43,7 @@ export interface QueryRecord {
   readonly relevant: readonly string[];
 }
 
-export type SplitName = "dev" | "val" | "sealed";
+export type SplitName = "dev" | "val" | "oov" | "sealed";
 
 export interface DatasetStats {
   readonly docCount: number;
@@ -53,7 +63,11 @@ export interface EngineAdapter {
   /** Build whatever index the engine needs. Not timed per-query. */
   build(corpus: readonly CorpusDoc[]): Promise<void>;
   /** Return up to `k` document ids, best first. Empty means "abstained". */
-  search(query: string, k: number): readonly string[];
+  search(
+    query: string,
+    k: number,
+    queryId?: string,
+  ): readonly string[] | Promise<readonly string[]>;
 }
 
 /** Per-query outcome. Only numeric fields survive into val/sealed result files. */

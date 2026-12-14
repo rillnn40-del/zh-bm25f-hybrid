@@ -9,8 +9,14 @@ import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import {
+  DEFAULT_EMBED_MODEL,
+  DEFAULT_RERANK_MODEL,
+  loadEmbeddingCache,
+  loadRerankCache,
+} from "../lib/cache.ts";
 import { REPO_ROOT } from "../lib/io.ts";
-import type { CorpusDoc, EngineAdapter } from "../lib/types.ts";
+import type { CorpusDoc, EngineAdapter, SplitName } from "../lib/types.ts";
 
 const require = createRequire(import.meta.url);
 
@@ -74,6 +80,13 @@ interface ZhIndex {
   readonly docCount: number;
 }
 
+interface ZhHit {
+  readonly id: string;
+  readonly score: number;
+  readonly lexicalStrong: boolean;
+  readonly kwicSnippet?: string;
+}
+
 interface ZhModule {
   buildHybridIndex(
     docs: readonly CorpusDoc[],
@@ -83,10 +96,39 @@ interface ZhModule {
     index: ZhIndex,
     options: {
       readonly queryText: string;
-      readonly queryEmbedding?: null;
+      readonly queryEmbedding?: { readonly vector: Float32Array; readonly model?: string } | null;
+      readonly vectorMap?: ReadonlyMap<string, Float32Array>;
+      readonly vectorMapModel?: string;
+      readonly strategy?: "rrf" | "rsf" | "dbsf";
+      readonly convexVectorAlpha?: number;
+      readonly minVectorOnlyCosine?: number;
+      readonly minVectorOnlyZScore?: number | null;
+      readonly candidatePoolSize?: number;
       readonly limit?: number;
     },
-  ): { readonly hits: readonly { readonly id: string; readonly lexicalStrong: boolean }[] };
+  ): { readonly hits: readonly ZhHit[] };
+  cosineSimilarity(a: Float32Array, b: Float32Array): number;
+  formatRerankDocument?(args: {
+    readonly title: string;
+    readonly aliases?: readonly string[];
+    readonly summary?: string;
+    readonly kwicSnippet?: string;
+    readonly fallbackContent?: string;
+  }): string;
+  rerankCandidates?(args: {
+    readonly query: string;
+    readonly candidates: readonly {
+      readonly id: string;
+      readonly text: string;
+      readonly stage1Score?: number;
+    }[];
+    readonly topN: number;
+    readonly endpoint: { readonly baseUrl: string; readonly model: string } | null;
+    readonly minRelevanceScore?: number;
+    readonly relativeMinRatio?: number;
+    readonly stage1RankBonus?: boolean;
+    readonly fetchImpl?: typeof fetch;
+  }): Promise<{ readonly items: readonly { readonly id: string }[] }>;
 }
 
 /**
@@ -398,12 +440,203 @@ export async function createJiebaBm25Adapter(): Promise<EngineAdapter> {
 }
 
 // ---------------------------------------------------------------------------
+// Dense-only & Hybrid / Rerank offline-cached adapters
+// ---------------------------------------------------------------------------
+
+export interface HybridTuneOptions {
+  readonly embedModel?: string;
+  readonly rerankModel?: string;
+  readonly strategy?: "rrf" | "rsf" | "dbsf";
+  readonly convexVectorAlpha?: number;
+  readonly minVectorOnlyCosine?: number;
+  readonly minVectorOnlyZScore?: number | null;
+  readonly candidatePoolSize?: number;
+  readonly rerankMinScore?: number;
+  readonly rerankRelativeRatio?: number;
+  readonly stage1RankBonus?: boolean;
+}
+
+export async function createDenseAdapter(
+  split: SplitName,
+  embedModel: string,
+): Promise<EngineAdapter> {
+  const module = (await importSource(join(REPO_ROOT, "src", "index.ts"))) as ZhModule;
+  const cache = await loadEmbeddingCache(split, embedModel);
+  let docEntries: Array<{ readonly id: string; readonly vec: Float32Array }> = [];
+  return {
+    name: "dense",
+    version: `${cache.model} (${cache.dim}d)`,
+    notes: [`offline cached exact Float32Array cosine (${cache.docVectors.size} docs)`],
+    async build(corpus) {
+      docEntries = corpus
+        .map((doc) => ({ id: doc.id, vec: cache.docVectors.get(doc.id) }))
+        .filter(
+          (item): item is { readonly id: string; readonly vec: Float32Array } =>
+            item.vec !== undefined,
+        );
+    },
+    search(_query, k, queryId) {
+      if (!queryId) throw new Error("dense adapter requires queryId");
+      const qVec = cache.queryVectorsById.get(queryId);
+      if (!qVec) throw new Error(`dense adapter: missing cached query vector for ${queryId}`);
+      const scored = docEntries.map((entry) => ({
+        id: entry.id,
+        sim: module.cosineSimilarity(qVec, entry.vec),
+      }));
+      scored.sort((a, b) => (b.sim !== a.sim ? b.sim - a.sim : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      return scored.slice(0, k).map((item) => item.id);
+    },
+  };
+}
+
+export async function createZhHybridAdapter(options: {
+  readonly split: SplitName;
+  readonly sourcePath: string;
+  readonly label: string;
+  readonly version: string;
+  readonly withRerank: boolean;
+  readonly tune?: HybridTuneOptions;
+}): Promise<EngineAdapter> {
+  const module = (await importSource(options.sourcePath)) as ZhModule;
+  const tune = options.tune ?? {};
+  const embedModel = tune.embedModel ?? DEFAULT_EMBED_MODEL;
+  const rerankModel = tune.rerankModel ?? DEFAULT_RERANK_MODEL;
+  const embCache = await loadEmbeddingCache(options.split, embedModel);
+  const rerankCache = options.withRerank
+    ? await loadRerankCache(options.split, embedModel, rerankModel)
+    : null;
+
+  let index: ZhIndex | null = null;
+  let docsById = new Map<string, CorpusDoc>();
+  const strategy = tune.strategy ?? "rsf";
+  const stage1Limit = 40;
+  const usePriors = strategy === "rsf" && tune.stage1RankBonus === undefined;
+  const notes = [
+    `embed=${embedModel} (${embCache.dim}d)`,
+    `strategy=${strategy}`,
+    ...(tune.convexVectorAlpha !== undefined ? [`alpha=${tune.convexVectorAlpha}`] : []),
+    ...(tune.minVectorOnlyZScore !== undefined ? [`z=${String(tune.minVectorOnlyZScore)}`] : []),
+    ...(tune.minVectorOnlyCosine !== undefined ? [`minCos=${tune.minVectorOnlyCosine}`] : []),
+    ...(options.withRerank
+      ? [
+          `rerank=${rerankModel} (cached)`,
+          ...(tune.rerankMinScore !== undefined ? [`minScore=${tune.rerankMinScore}`] : []),
+          ...(tune.rerankRelativeRatio !== undefined ? [`relRatio=${tune.rerankRelativeRatio}`] : []),
+          usePriors ? "stage1Score=rsf" : `stage1Bonus=${String(tune.stage1RankBonus ?? false)}`,
+        ]
+      : []),
+  ];
+
+  const runStage1 = (query: string, k: number, queryId?: string) => {
+    if (!index) throw new Error(`${options.label}: build() was not called`);
+    if (!queryId) throw new Error(`${options.label} requires queryId`);
+    const qVec = embCache.queryVectorsById.get(queryId);
+    if (!qVec) throw new Error(`${options.label}: missing query vector for ${queryId}`);
+    return module.searchHybridIndex(index, {
+      queryText: query,
+      queryEmbedding: { model: embCache.model, vector: qVec },
+      vectorMap: embCache.docVectors,
+      vectorMapModel: embCache.model,
+      ...(tune.strategy !== undefined ? { strategy: tune.strategy } : {}),
+      ...(tune.convexVectorAlpha !== undefined
+        ? { convexVectorAlpha: tune.convexVectorAlpha }
+        : {}),
+      ...(tune.minVectorOnlyCosine !== undefined
+        ? { minVectorOnlyCosine: tune.minVectorOnlyCosine }
+        : {}),
+      ...(tune.minVectorOnlyZScore !== undefined
+        ? { minVectorOnlyZScore: tune.minVectorOnlyZScore }
+        : {}),
+      ...(tune.candidatePoolSize !== undefined
+        ? { candidatePoolSize: tune.candidatePoolSize }
+        : {}),
+      limit: k,
+    });
+  };
+
+  return {
+    name: options.label,
+    version: options.version,
+    notes,
+    async build(corpus) {
+      index = module.buildHybridIndex(corpus);
+      docsById = new Map(corpus.map((doc) => [doc.id, doc]));
+    },
+    search(query, k, queryId) {
+      if (!options.withRerank) {
+        return runStage1(query, k, queryId).hits.map((hit) => hit.id);
+      }
+      if (!module.formatRerankDocument || !module.rerankCandidates) {
+        throw new Error(`${options.label}: missing rerank exports in ${options.sourcePath}`);
+      }
+      const stage1 = runStage1(query, stage1Limit, queryId);
+      if (stage1.hits.length === 0) {
+        return [];
+      }
+      const cachedRow = queryId ? rerankCache?.get(queryId) : undefined;
+      if (!cachedRow) {
+        throw new Error(`${options.label}: missing cached rerank scores for ${queryId}`);
+      }
+      const candidates = stage1.hits.map((hit) => {
+        const doc = docsById.get(hit.id);
+        return {
+          id: hit.id,
+          ...(usePriors ? { stage1Score: hit.score } : {}),
+          text: module.formatRerankDocument!({
+            title: doc?.title?.trim() || hit.id,
+            ...(doc?.aliases ? { aliases: doc.aliases } : {}),
+            ...(doc?.summary ? { summary: doc.summary } : {}),
+            ...(hit.kwicSnippet ? { kwicSnippet: hit.kwicSnippet } : {}),
+            fallbackContent: doc?.content ?? "",
+          }),
+        };
+      });
+      // Validate outside the production fail-open fetch boundary. Never leak
+      // validation query or document IDs in a cache error.
+      const results = candidates.map((candidate, index) => {
+        const score = cachedRow[candidate.id];
+        if (score === undefined || !Number.isFinite(score)) {
+          throw new Error(`${options.label}: missing cached rerank score; check candidate pool coverage`);
+        }
+        return { index, relevance_score: score };
+      });
+      const cachedFetch: typeof fetch = async () => {
+        return new Response(JSON.stringify({ results }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+      return module
+        .rerankCandidates({
+          query,
+          candidates,
+          topN: k,
+          endpoint: { baseUrl: "https://cached.local/v1", model: rerankModel },
+          ...(tune.rerankMinScore !== undefined
+            ? { minRelevanceScore: tune.rerankMinScore }
+            : {}),
+          ...(tune.rerankRelativeRatio !== undefined
+            ? { relativeMinRatio: tune.rerankRelativeRatio }
+            : {}),
+          ...(tune.stage1RankBonus !== undefined
+            ? { stage1RankBonus: tune.stage1RankBonus }
+            : {}),
+          fetchImpl: cachedFetch,
+        })
+        .then((res) => res.items.map((item) => item.id));
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
 
 export interface EngineSelection {
+  readonly split: SplitName;
   readonly engines: readonly string[];
   readonly candidatePath?: string;
+  readonly hybridTune?: HybridTuneOptions;
 }
 
 export const KNOWN_ENGINES = [
@@ -414,10 +647,18 @@ export const KNOWN_ENGINES = [
   "jieba-bm25",
 ] as const;
 
+export const HYBRID_ENGINES = [
+  "zhbm25f",
+  "dense",
+  "zhbm25f:hybrid",
+  "zhbm25f:hybrid+rerank",
+] as const;
+
 export async function resolveEngines(
   selection: EngineSelection,
 ): Promise<EngineAdapter[]> {
   const adapters: EngineAdapter[] = [];
+  const embedModel = selection.hybridTune?.embedModel ?? DEFAULT_EMBED_MODEL;
   for (const name of selection.engines) {
     if (name === "zhbm25f") {
       adapters.push(
@@ -426,6 +667,45 @@ export async function resolveEngines(
           label: "zhbm25f",
           version: await defaultZhBm25fVersion(),
           notes: ["lexical channel only (queryEmbedding: null), default includeZhSubgrams"],
+        }),
+      );
+      continue;
+    }
+    if (name === "dense") {
+      adapters.push(await createDenseAdapter(selection.split, embedModel));
+      continue;
+    }
+    if (name === "zhbm25f:hybrid" || name === "zhbm25f:hybrid+rerank") {
+      adapters.push(
+        await createZhHybridAdapter({
+          split: selection.split,
+          sourcePath: join(REPO_ROOT, "src", "index.ts"),
+          label: name,
+          version: await defaultZhBm25fVersion(),
+          withRerank: name === "zhbm25f:hybrid+rerank",
+          ...(selection.hybridTune ? { tune: selection.hybridTune } : {}),
+        }),
+      );
+      continue;
+    }
+    if (
+      name.startsWith("zhbm25f:hybrid@") ||
+      name.startsWith("zhbm25f:hybrid+rerank@")
+    ) {
+      const isRerank = name.startsWith("zhbm25f:hybrid+rerank@");
+      const prefix = isRerank ? "zhbm25f:hybrid+rerank@" : "zhbm25f:hybrid@";
+      const path = name.slice(prefix.length);
+      if (!path) {
+        throw new Error(`${prefix}<path> requires a path to another src/index.ts`);
+      }
+      adapters.push(
+        await createZhHybridAdapter({
+          split: selection.split,
+          sourcePath: path,
+          label: name,
+          version: "external",
+          withRerank: isRerank,
+          ...(selection.hybridTune ? { tune: selection.hybridTune } : {}),
         }),
       );
       continue;
@@ -471,11 +751,11 @@ export async function resolveEngines(
       adapters.push(await createJiebaBm25Adapter());
       continue;
     }
-    if (name === "all") {
+    if (name === "all" || name === "all-hybrid") {
       continue;
     }
     throw new Error(
-      `unknown engine "${name}" (known: ${KNOWN_ENGINES.join(", ")}, all, candidate)`,
+      `unknown engine "${name}" (known: ${KNOWN_ENGINES.join(", ")}, ${HYBRID_ENGINES.filter((e) => e !== "zhbm25f").join(", ")}, all, all-hybrid, candidate)`,
     );
   }
   return adapters;

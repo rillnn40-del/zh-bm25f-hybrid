@@ -46,7 +46,12 @@ import type {
   QueryRecord,
   SplitName,
 } from "./lib/types.ts";
-import { KNOWN_ENGINES, resolveEngines } from "./engines/index.ts";
+import {
+  HYBRID_ENGINES,
+  KNOWN_ENGINES,
+  resolveEngines,
+  type HybridTuneOptions,
+} from "./engines/index.ts";
 
 const TOP_K = 10;
 const WARMUP_ROUNDS = 3;
@@ -58,25 +63,37 @@ interface CliOptions {
   readonly engines: readonly string[];
   readonly showFailures: boolean;
   readonly verifyOnly: boolean;
+  readonly fast: boolean;
   readonly releasing: boolean;
   readonly compare: readonly [string, string] | null;
   readonly candidatePath?: string;
   readonly limit: number;
+  readonly hybridTune: HybridTuneOptions;
 }
 
 function usage(): string {
   return [
-    "usage: npm run bench -- --split <dev|val|sealed> [options]",
+    "usage: npm run bench -- --split <dev|val|oov|sealed> [options]",
     "",
-    "  --split <name>        dev | val | sealed",
-    "  --engines <list>      comma list, or 'all'",
-    `                        (${KNOWN_ENGINES.join(", ")})`,
-    "  --candidate <path>    another src/index.ts, run as 'candidate'",
-    "  --compare <A> <B>     paired RR@10 comparison (10k bootstrap, fixed seed)",
-    "  --show-failures       dev only: print per-query failures",
-    "  --verify-only         sealed only: check files, counts and SHA-256",
-    "  --i-am-releasing      required to score the sealed split",
-    `  --limit <n>           top-k returned per query (default ${TOP_K})`,
+    "  --split <name>             dev | val | oov | sealed",
+    "  --engines <list>           comma list, 'all', or 'all-hybrid'",
+    `                             (${KNOWN_ENGINES.join(", ")}, dense, zhbm25f:hybrid, zhbm25f:hybrid+rerank)`,
+    "  --candidate <path>         another src/index.ts, run as 'candidate'",
+    "  --compare <A> <B>          paired RR@10 comparison (10k bootstrap, fixed seed)",
+    "  --show-failures            dev only: print per-query failures",
+    "  --fast                     one pass without warmup, writes to results/fast/",
+    "  --verify-only              sealed only: check files, counts and SHA-256",
+    "  --i-am-releasing           required to score the sealed split",
+    `  --limit <n>                top-k returned per query (default ${TOP_K})`,
+    "  --embed-model <id>         cached embedding model (default Qwen/Qwen3-Embedding-4B)",
+    "  --rerank-model <id>        cached rerank model (default Qwen/Qwen3-Reranker-4B)",
+    "  --strategy <rsf|rrf|dbsf>  hybrid fusion strategy (default rsf)",
+    "  --alpha <num>              fixed vector weight (default RSF adapts to the query)",
+    "  --z-score <num|none>       vector-only MAD z-score (or 'none')",
+    "  --min-cosine <num>         fixed cosine floor (default adaptive RSF 0.2 with MAD, else 0.38)",
+    "  --rerank-min-score <num>   reranker [0,1] absolute floor (default 0.15)",
+    "  --rerank-rel-ratio <num>   reranker relative peak ratio (default 0.28)",
+    "  --stage1-bonus             enable stage-1 rank bonus in reranker",
   ].join("\n");
 }
 
@@ -90,10 +107,20 @@ function parseArgs(
   let engines: string[] = [];
   let showFailures = false;
   let verifyOnly = false;
+  let fast = false;
   let releasing = false;
   let compare: [string, string] | null = null;
   let candidatePath: string | undefined;
   let limit = TOP_K;
+  let embedModel: string | undefined;
+  let rerankModel: string | undefined;
+  let strategy: "rrf" | "rsf" | "dbsf" | undefined;
+  let convexVectorAlpha: number | undefined;
+  let minVectorOnlyZScore: number | null | undefined;
+  let minVectorOnlyCosine: number | undefined;
+  let rerankMinScore: number | undefined;
+  let rerankRelativeRatio: number | undefined;
+  let stage1RankBonus: boolean | undefined;
 
   const requireValue = (index: number, flag: string): string => {
     const value = argv[index + 1];
@@ -108,8 +135,13 @@ function parseArgs(
     switch (arg) {
       case "--split": {
         const value = requireValue(i, arg);
-        if (value !== "dev" && value !== "val" && value !== "sealed") {
-          throw new Error(`unknown split "${value}" (dev | val | sealed)`);
+        if (
+          value !== "dev" &&
+          value !== "val" &&
+          value !== "oov" &&
+          value !== "sealed"
+        ) {
+          throw new Error(`unknown split "${value}" (dev | val | oov | sealed)`);
         }
         split = value;
         i += 1;
@@ -140,6 +172,9 @@ function parseArgs(
       case "--show-failures":
         showFailures = true;
         break;
+      case "--fast":
+        fast = true;
+        break;
       case "--verify-only":
         verifyOnly = true;
         break;
@@ -155,6 +190,76 @@ function parseArgs(
         i += 1;
         break;
       }
+      case "--embed-model":
+        embedModel = requireValue(i, arg);
+        i += 1;
+        break;
+      case "--rerank-model":
+        rerankModel = requireValue(i, arg);
+        i += 1;
+        break;
+      case "--strategy": {
+        const s = requireValue(i, arg);
+        if (s !== "rrf" && s !== "rsf" && s !== "dbsf") {
+          throw new Error("--strategy must be rrf | rsf | dbsf");
+        }
+        strategy = s;
+        i += 1;
+        break;
+      }
+      case "--alpha": {
+        const val = Number.parseFloat(requireValue(i, arg));
+        if (!Number.isFinite(val) || val < 0 || val > 1) {
+          throw new Error("--alpha must be in [0, 1]");
+        }
+        convexVectorAlpha = val;
+        i += 1;
+        break;
+      }
+      case "--z-score": {
+        const raw = requireValue(i, arg);
+        if (raw === "none" || raw === "null") {
+          minVectorOnlyZScore = null;
+        } else {
+          const val = Number.parseFloat(raw);
+          if (!Number.isFinite(val) || val < 0) {
+            throw new Error("--z-score must be a non-negative number or 'none'");
+          }
+          minVectorOnlyZScore = val;
+        }
+        i += 1;
+        break;
+      }
+      case "--min-cosine": {
+        const val = Number.parseFloat(requireValue(i, arg));
+        if (!Number.isFinite(val) || val < -1 || val > 1) {
+          throw new Error("--min-cosine must be in [-1, 1]");
+        }
+        minVectorOnlyCosine = val;
+        i += 1;
+        break;
+      }
+      case "--rerank-min-score": {
+        const val = Number.parseFloat(requireValue(i, arg));
+        if (!Number.isFinite(val) || val < 0 || val > 1) {
+          throw new Error("--rerank-min-score must be in [0, 1]");
+        }
+        rerankMinScore = val;
+        i += 1;
+        break;
+      }
+      case "--rerank-rel-ratio": {
+        const val = Number.parseFloat(requireValue(i, arg));
+        if (!Number.isFinite(val) || val < 0 || val > 1) {
+          throw new Error("--rerank-rel-ratio must be in [0, 1]");
+        }
+        rerankRelativeRatio = val;
+        i += 1;
+        break;
+      }
+      case "--stage1-bonus":
+        stage1RankBonus = true;
+        break;
       default:
         throw new Error(`unknown argument "${arg}"\n\n${usage()}`);
     }
@@ -172,6 +277,9 @@ function parseArgs(
     );
   }
   if (split === "sealed") {
+    if (fast) {
+      throw new Error("--fast is unavailable for sealed evaluation");
+    }
     if (showFailures) {
       throw new Error(
         "--show-failures is refused for the sealed split: sealed is summary-only.",
@@ -193,6 +301,18 @@ function parseArgs(
     }
   }
 
+  const hybridTune: HybridTuneOptions = {
+    ...(embedModel !== undefined ? { embedModel } : {}),
+    ...(rerankModel !== undefined ? { rerankModel } : {}),
+    ...(strategy !== undefined ? { strategy } : {}),
+    ...(convexVectorAlpha !== undefined ? { convexVectorAlpha } : {}),
+    ...(minVectorOnlyZScore !== undefined ? { minVectorOnlyZScore } : {}),
+    ...(minVectorOnlyCosine !== undefined ? { minVectorOnlyCosine } : {}),
+    ...(rerankMinScore !== undefined ? { rerankMinScore } : {}),
+    ...(rerankRelativeRatio !== undefined ? { rerankRelativeRatio } : {}),
+    ...(stage1RankBonus !== undefined ? { stage1RankBonus } : {}),
+  };
+
   if (split === "sealed" && verifyOnly) {
     // Verification reads files only; engine selection is meaningless here.
     return {
@@ -200,10 +320,12 @@ function parseArgs(
       engines: [],
       showFailures,
       verifyOnly,
+      fast,
       releasing,
       compare: null,
       ...(candidatePath === undefined ? {} : { candidatePath }),
       limit,
+      hybridTune,
     };
   }
 
@@ -221,16 +343,27 @@ function parseArgs(
 
   // Default to every engine; the headline runs use `--engines all` explicitly.
   const requested = engines.length === 0 ? ["all"] : engines;
-  const expanded = requested.includes("all") ? [...KNOWN_ENGINES] : requested;
+  const expanded: string[] = [];
+  for (const item of requested) {
+    if (item === "all") {
+      expanded.push(...KNOWN_ENGINES);
+    } else if (item === "all-hybrid") {
+      expanded.push(...HYBRID_ENGINES);
+    } else {
+      expanded.push(item);
+    }
+  }
   return {
     split,
     engines: expanded,
     showFailures,
     verifyOnly,
+    fast,
     releasing,
     compare,
     ...(candidatePath === undefined ? {} : { candidatePath }),
     limit,
+    hybridTune,
   };
 }
 
@@ -313,25 +446,30 @@ async function runEngine(
   queries: readonly QueryRecord[],
   limit: number,
   keepRankings: boolean,
+  fast: boolean,
 ): Promise<EngineRun> {
   const buildStart = process.hrtime.bigint();
   await engine.build(corpus);
   const indexMs = Number(process.hrtime.bigint() - buildStart) / 1e6;
 
   // Warm up so the latency numbers describe steady state, not JIT compilation.
-  for (let round = 0; round < WARMUP_ROUNDS; round += 1) {
+  for (let round = 0; round < (fast ? 0 : WARMUP_ROUNDS); round += 1) {
     for (const query of queries) {
-      engine.search(query.text, limit);
+      const res = engine.search(query.text, limit, query.id);
+      if (res instanceof Promise) {
+        await res;
+      }
     }
   }
 
   const samples: number[] = [];
   const outcomes: QueryOutcome[] = [];
   const rankings = new Map<string, readonly string[]>();
-  for (let round = 0; round < LATENCY_ROUNDS; round += 1) {
+  for (let round = 0; round < (fast ? 1 : LATENCY_ROUNDS); round += 1) {
     for (const query of queries) {
       const start = process.hrtime.bigint();
-      const ranking = engine.search(query.text, limit);
+      const raw = engine.search(query.text, limit, query.id);
+      const ranking = raw instanceof Promise ? await raw : raw;
       samples.push(Number(process.hrtime.bigint() - start) / 1e6);
       if (round === 0) {
         outcomes.push(scoreQuery(query, ranking, limit));
@@ -646,10 +784,12 @@ async function main(): Promise<number> {
   const queriesSha = await sha256File(queriesPath);
 
   const engines = await resolveEngines({
+    split: options.split,
     engines: options.engines,
     ...(options.candidatePath === undefined
       ? {}
       : { candidatePath: options.candidatePath }),
+    hybridTune: options.hybridTune,
   });
   if (engines.length === 0) {
     console.error("no engines selected");
@@ -661,9 +801,10 @@ async function main(): Promise<number> {
   );
 
   const keepRankings = options.split === "dev";
+  if (options.fast) console.log("Fast exploration only: one cold pass, no warmup.");
   const runs: EngineRun[] = [];
   for (const engine of engines) {
-    const run = await runEngine(engine, corpus, queries, options.limit, keepRankings);
+    const run = await runEngine(engine, corpus, queries, options.limit, keepRankings, options.fast);
     runs.push(run);
     if (engine.notes && engine.notes.length > 0) {
       console.log(`  ${engine.name} ${engine.version}: ${engine.notes.join("; ")}`);
@@ -672,7 +813,11 @@ async function main(): Promise<number> {
 
   console.log("");
   printTable(runs.map(toRow));
-  if (options.split === "dev" || options.split === "val") {
+  if (
+    options.split === "dev" ||
+    options.split === "val" ||
+    options.split === "oov"
+  ) {
     printBucketTables(runs);
   }
 
@@ -693,13 +838,16 @@ async function main(): Promise<number> {
     }
   }
 
-  const resultsDir = join(RESULTS_ROOT, options.split);
+  const resultsDir = options.fast
+    ? join(RESULTS_ROOT, "fast", options.split)
+    : join(RESULTS_ROOT, options.split);
   await ensureDir(resultsDir);
   for (const run of runs) {
     const file = join(resultsDir, `${sanitizeFileName(run.engine.name)}.json`);
     const summary = summarizeRun(run);
     const payload = {
       split: options.split,
+      fast: options.fast,
       engine: run.engine.name,
       engineVersion: run.engine.version,
       notes: run.engine.notes ?? [],

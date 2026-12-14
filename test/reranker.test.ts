@@ -208,3 +208,78 @@ test("rerankWithLocalOverlap provides deterministic offline ranking", () => {
   assert.equal(res.applied, true);
   assert.equal(res.items[0]?.id, "y");
 });
+
+function scoredRequest(scores: number[], priors: (number | undefined)[]) {
+  return {
+    query: "north harbor",
+    candidates: priors.map((stage1Score, i) => ({
+      id: String(i), text: `document ${i}`, stage1Score,
+    })),
+    topN: priors.length,
+    endpoint: { baseUrl: "https://rerank.example.test/v1", model: "test" },
+    fetchImpl: async () => Response.json({
+      results: scores.map((relevance_score, index) => ({ index, relevance_score })),
+    }),
+  };
+}
+
+test("uses normalized stage-one evidence to retain corroborated tail results and report raw scores", async () => {
+  const args = scoredRequest([0.6, 0.85, 0.03, 0.01], [1, 0.8, 0.7, 0]);
+  const res = await rerankCandidates(args);
+  assert.deepEqual(res.items.map((item) => [item.id, item.score]), [
+    ["0", 0.6], ["1", 0.85], ["2", 0.03],
+  ]);
+  assert.equal(res.filteredOutCount, 1);
+  assert.equal(res.lowConfidence, false);
+  const raw = await rerankCandidates({ ...args, stage1RankBonus: false });
+  assert.deepEqual(raw.items.map((item) => item.id), ["1", "0"]);
+});
+
+test("rejects weak evidence even with a high prior and supports retrieval without abstention", async () => {
+  const args = scoredRequest([0.05, 0.03], [1, 0.8]);
+  const res = await rerankCandidates(args);
+  assert.equal(res.abstained, true);
+  assert.equal(res.filteredOutCount, 2);
+  const retrieval = await rerankCandidates({ ...args, minRelevanceScore: 0 });
+  assert.equal(retrieval.lowConfidence, true);
+  assert.equal(retrieval.items.length, 2);
+});
+
+test("falls back to raw order for incomplete or invalid priors and unbounded logits", async () => {
+  for (const bad of [undefined, NaN, Infinity, -0.1, 2]) {
+    const res = await rerankCandidates(scoredRequest([0.6, 0.7], [1, bad]));
+    assert.deepEqual(res.items.map((item) => item.id), ["1", "0"]);
+  }
+  const logits = await rerankCandidates(scoredRequest([-1, 0.1], [1, 0]));
+  assert.deepEqual(logits.items.map((item) => item.score), [0.1, -1]);
+});
+
+test("joint filtering verifies the fused winner and applies the relative gate to its priority", async () => {
+  const rejected = await rerankCandidates(scoredRequest([0.01, 0.6], [1, 0.1]));
+  assert.equal(rejected.abstained, true);
+  assert.equal(rejected.filteredOutCount, 2);
+  const below = await rerankCandidates({
+    ...scoredRequest([0.3, 0.25, 0.24], [0.85, 0.375, 0.375]),
+    relativeMinRatio: 0.5,
+  });
+  assert.deepEqual(below.items.map((h) => h.id), ["0", "1"]);
+  assert.equal(below.filteredOutCount, 1);
+  assert.equal(below.lowConfidence, true);
+});
+
+test("joint ranking never sends priors upstream or revives missing scores", async () => {
+  const request = scoredRequest([0.4, 0.6], [0.8, 0.1]);
+  let body: unknown;
+  const res = await rerankCandidates({
+    ...request,
+    fetchImpl: async (_, init) => {
+      body = JSON.parse(String(init?.body));
+      return Response.json({ results: [{ index: 1, relevance_score: 0.6 }] });
+    },
+  });
+  assert.deepEqual(body, {
+    query: request.query, documents: ["document 0", "document 1"],
+    model: "test", top_n: 2, return_documents: false,
+  });
+  assert.deepEqual(res.items, [{ id: "1", index: 1, score: 0.6 }]);
+});

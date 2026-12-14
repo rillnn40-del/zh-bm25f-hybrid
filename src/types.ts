@@ -53,6 +53,7 @@ export interface HybridSearchOptions {
   readonly limit?: number;
   readonly candidatePoolSize?: number;
   readonly strategy?: FusionStrategy;
+  /** A fixed weight opts out of automatic RSF weighting and exact-name priority. */
   readonly convexVectorAlpha?: number;
   readonly rrfK?: number;
   /** Minimum cosine applied when lexical coverage is not strong (or unconditionally in `rerank_only`). */
@@ -114,6 +115,8 @@ export type RerankDegradedReason =
 export interface RerankCandidateInput {
   readonly id: string;
   readonly text: string;
+  /** Pass the normalized RSF hit score for every candidate to opt into joint ranking. */
+  readonly stage1Score?: number;
 }
 
 export interface RerankOrderedItem {
@@ -127,9 +130,9 @@ export interface RerankResult {
   readonly applied: boolean;
   readonly items: readonly RerankOrderedItem[];
   readonly degradedReason: RerankDegradedReason;
-  /** True when reranking succeeded on `[0, 1]` scores and all candidates fell below the cutoff. */
+  /** True when probability-based filtering rejected the entire result. */
   readonly abstained: boolean;
-  /** True when retained `[0, 1]` candidates sit below the confidence ceiling (`0.35`). */
+  /** True when the leading retained result has low reranker confidence. */
   readonly lowConfidence: boolean;
   /** Count of scored candidates filtered out by the absolute floor or relative ratio gate. */
   readonly filteredOutCount: number;

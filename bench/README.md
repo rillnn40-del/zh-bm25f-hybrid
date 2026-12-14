@@ -20,6 +20,7 @@ npm run bench:prepare
 
 - `dev`：CMRC 2018 train（`ymcui/cmrc2018` GitHub 上的 SQuAD 格式原始 JSON，带 `title`），文档 = 段落，`title` = 维基条目名；另带 Wikidata 别名 bucket（30 条“别名 → 该条目全部段落”）。
 - `val`：CMRC 2018 dev（808 篇，150 条 `qa` + 40 条 `negative`）**合并** C-MTEB `DuRetrieval` 高混淆度子集（约 3,200 篇，200 条多相关文档 `web_qa` + 40 条 `negative`），让 `val` 既有结构化百科又有真实网页长尾查询，不会因 CMRC 单集饱和而失去区分度。
+- `oov`（方向 C）：`C-MTEB/VideoRetrieval`（音译/虚构专名）+ `C-MTEB/EcomRetrieval`（无空格中英混排型号与复合词）+ Wikidata 空正文双语术语表（`content: ""`，仅 `title` / `aliases` / `summary`）+ 40 条负例，专门测零词典 OOV、双语混排和空正文术语召回。
 - `sealed`：C-MTEB `T2Retrieval` + `T2Retrieval-qrels`，写到仓库**之外**的 `ZH_BENCH_SEALED_DIR`（默认 `D:\Progran Files\Dev\Projects\zh-bm25f-bench-sealed`）。已存在时默认不覆盖，`--force-sealed` 才重建。
 - 无答案查询的统一构造：抽出查询 → 把它们的全部相关文档从语料删掉 → `relevant: []`、`bucket: "negative"`。manifest 里注明了“近重复段落可能让少量负例仍可答”的噪声。
 - 种子固定；每个 manifest 记录上游 revision、种子、行数和每个文件的 SHA-256。上游数据一改，哈希就会变，不会悄悄换数据。
@@ -47,7 +48,22 @@ npm run bench -- --split val --compare zhbm25f jieba-bm25
 npm run bench -- --split sealed --verify-only
 ```
 
-- 引擎：`zhbm25f`、`minisearch:default`、`minisearch:segmenter`、`orama`、`jieba-bm25`。`all` 表示全部。
+- 引擎：`zhbm25f`、`minisearch:default`、`minisearch:segmenter`、`orama`、`jieba-bm25`。`all` 表示全部纯词法引擎。
+- 方向 A（离线缓存全链路评测）：先运行一次 `bench:embed` 与 `bench:rerank-cache`（只针对 `dev` 和 `val`，绝不提前碰 `sealed`），之后可纯离线零费用跑 `--engines all-hybrid`（即 `zhbm25f`、`dense`、`zhbm25f:hybrid`、`zhbm25f:hybrid+rerank`）：
+
+```powershell
+$env:SILICONFLOW_API_KEY = "sk-..."
+npm run bench:embed -- --split dev,val --model Qwen/Qwen3-Embedding-4B
+npm run bench:rerank-cache -- --split dev,val --embed-model Qwen/Qwen3-Embedding-4B --rerank-model Qwen/Qwen3-Reranker-4B
+npm run bench -- --split val --engines all-hybrid
+```
+
+默认混合评测使用自适应 RSF，重排时把每条候选的归一化 RSF 分数作为 `stage1Score` 传入。重排适配器只重放本地分数，若缺少候选分数，在进入线上容错逻辑前直接报错。阶段一返回的前 40 条应在缓存的两路前 40 名并集内。重排延迟不包含远程请求及模型推理。
+
+- 开发迭代可追加 `--fast`，只跑一轮且不预热，结果写入 `bench/results/fast/<split>/`。正式对照请去掉此参数，保留三轮预热和五轮计时。
+- `--alpha 0.2` 使用固定线性权重。`--stage1-bonus` 选择原有名次加权规则，跳过联合重排。
+- `--rerank-min-score 0` 用于只关心排序的对照，会关闭绝对拒答门槛。比较误召回率时应同时报告使用默认门槛的结果。
+
 - 对照实现一律默认参数，不做调参。
 - `--candidate <另一份 src/index.ts>`（或 `zhbm25f@<path>`）可对另一个 worktree 做 A/B，不需要在库里加实验开关。
 - 指标：正查询 R@5 / R@10 / MRR@10 / nDCG@10；负查询误召回率（返回 ≥ 1 条的比例）。没有拒答机制的引擎照实显示“无拒答机制”，不拿 100% 假装是数据问题。

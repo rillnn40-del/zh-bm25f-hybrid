@@ -198,11 +198,9 @@ export function formatRerankDocument(args: {
  * `POST /rerank` endpoint. Fails open to Stage-1 ordering on timeout, abort, HTTP error,
  * or malformed/out-of-range payloads.
  *
- * When all scores fall in `[0, 1]`, candidates must clear
- * `max(minRelevanceScore, topScore * relativeMinRatio)`. By default, surviving items
- * are ordered strictly by their raw reranker `score`. Pass `stage1RankBonus: true` to
- * apply the optional reciprocal-rank bonus `score * (1 + 1 / (stage1Index + 1))` while
- * preserving raw `score`. Unbounded logits bypass probability gating and rank fusion.
+ * With complete normalized stage1Score inputs, verify the leading answer and use
+ * relative fused scores to retain supporting documents. Otherwise filter each
+ * raw probability independently. Logits always bypass both gates and fusion.
  */
 export async function rerankCandidates(args: {
   readonly query: string;
@@ -210,13 +208,15 @@ export async function rerankCandidates(args: {
   readonly topN: number;
   readonly endpoint: RerankEndpointConfig | null;
   readonly timeoutMs?: number;
+  /** Absolute reranker floor for the joint winner, or each item without priors. */
   readonly minRelevanceScore?: number;
   readonly relativeMinRatio?: number;
   /** Allow verifying a lone candidate (e.g. a vector-only hit susceptible to false positives). */
   readonly verifySingleCandidate?: boolean;
   /**
    * When `true`, weight surviving `[0, 1]` candidates by `score * (1 + 1 / (stage1Index + 1))`
-   * to favor Stage-1 rank when using noisy rerankers (default `false`).
+   * to favor Stage-1 rank. Explicit true or false selects the legacy per-item
+   * filtering path, ignoring any stage1Score inputs.
    */
   readonly stage1RankBonus?: boolean;
   readonly signal?: AbortSignal;
@@ -354,6 +354,34 @@ export async function rerankCandidates(args: {
         ? Math.max(0, args.relativeMinRatio)
         : DEFAULT_RERANK_RELATIVE_MIN_RATIO;
     const topScore = Math.max(...bestByIndex.values());
+    const joint =
+      args.stage1RankBonus === undefined &&
+      sliced.every(
+        ({ stage1Score }) =>
+          typeof stage1Score === "number" && stage1Score >= 0 && stage1Score <= 1,
+      );
+    if (joint) {
+      // Treat the two first-stage channels together as two votes, and the
+      // cross-encoder as one. Priorities are internal; scores remain raw.
+      const priority = (item: RerankOrderedItem): number =>
+        2 * sliced[item.index]!.stage1Score! + item.score;
+      scored.sort(
+        (a, b) => priority(b) - priority(a) || b.score - a.score || a.index - b.index,
+      );
+      const winner = scored[0]!;
+      const cutoff = priority(winner) * relativeRatio;
+      const kept = winner.score < minScore
+        ? []
+        : scored.filter((item) => priority(item) >= cutoff);
+      return {
+        applied: true,
+        items: kept.slice(0, effectiveTopN),
+        degradedReason: null,
+        abstained: kept.length === 0,
+        lowConfidence: kept.length > 0 && winner.score < DEFAULT_RERANK_LOW_CONFIDENCE_CEILING,
+        filteredOutCount: scored.length - kept.length,
+      };
+    }
     const cutoff = Math.max(minScore, topScore * relativeRatio);
     const kept = scored.filter((item) => item.score >= cutoff);
 
