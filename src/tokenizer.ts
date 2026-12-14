@@ -15,12 +15,13 @@ const PHRASE_GAP_RE = /^[ \t-]+$/u;
 
 const zhWordSegmenter = new Intl.Segmenter("zh-CN", { granularity: "word" });
 
-export function addDocumentFieldTokens(
-  rawText: string,
+/** Emits every occurrence but counts only word tokens toward field length. */
+export function forEachFieldToken(
+  normalizedText: string,
   includeZhSubgrams: boolean,
-  tfOut: Map<string, number>,
+  emit: (key: string) => void,
 ): number {
-  const norm = normalizeText(rawText).trim();
+  const norm = normalizedText.trim();
   if (norm.length === 0) {
     return 0;
   }
@@ -38,16 +39,14 @@ export function addDocumentFieldTokens(
       prevNonHanEnd = -1;
       continue;
     }
-    const key = `w:${seg}`;
-    tfOut.set(key, (tfOut.get(key) ?? 0) + 1);
+    emit(`w:${seg}`);
     length += 1;
     if (!isHan) {
       if (
         prevNonHan !== null &&
         PHRASE_GAP_RE.test(norm.slice(prevNonHanEnd, part.index))
       ) {
-        const phraseKey = `p:${prevNonHan} ${seg}`;
-        tfOut.set(phraseKey, (tfOut.get(phraseKey) ?? 0) + 1);
+        emit(`p:${prevNonHan} ${seg}`);
       }
       prevNonHan = seg;
       prevNonHanEnd = part.index + seg.length;
@@ -62,8 +61,7 @@ export function addDocumentFieldTokens(
     while (match !== null) {
       const chars = Array.from(match[0]);
       for (let i = 0; i < chars.length - 1; i += 1) {
-        const key = `b:${chars[i]!}${chars[i + 1]!}`;
-        tfOut.set(key, (tfOut.get(key) ?? 0) + 1);
+        emit(`b:${chars[i]!}${chars[i + 1]!}`);
       }
       match = HAN_RUN_RE.exec(norm);
     }

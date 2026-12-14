@@ -201,3 +201,88 @@ test("indexes glossary entries with empty/omitted content while skipping all-emp
   const hitByOnlyAlias = searchHybridIndex(index, { queryText: "旧港口钟楼" });
   assert.equal(hitByOnlyAlias.hits[0]?.id, "glossary-2");
 });
+
+test("allows a shared alias to stand alone even when its IDF is very small", () => {
+  const docs = Array.from({ length: 15 }, (_, i) => ({
+    id: String(i),
+    title: `station ${i}`,
+    aliases: ["灯塔"],
+  }));
+  const index = buildHybridIndex(docs);
+  const result = searchHybridIndex(index, { queryText: "灯塔" });
+  assert.equal(result.bm25HitCount, docs.length);
+  assert.equal(searchHybridIndex(index, { queryText: "灯塔 孤星" }).bm25HitCount, 0);
+});
+
+test("counts unseen words at zero document frequency in the coverage denominator", () => {
+  const docs = Array.from({ length: 15 }, (_, i) => ({
+    id: String(i),
+    text: i < 4 ? "harbor" : "inland",
+  }));
+  // For U=2, a lone match needs twice its IDF to cover the missing term.
+  // 2 log(16/4.5) lies between log(16/1.5) and log(16/0.5).
+  const queryText = "harbor unknown";
+  assert.deepEqual(scorePlainDocumentsBm25({ docs, queryText }), []);
+  const index = buildHybridIndex(docs.map(({ id, text }) => ({ id, content: text })));
+  const result = searchHybridIndex(index, { queryText });
+  assert.equal(result.bm25HitCount, 0);
+  assert.equal(result.queryTermIdfs.has("w:unknown"), false);
+  assert.equal(searchHybridIndex(index, { queryText: "harbor" }).bm25HitCount, 4);
+});
+
+test("counts each document once across fields and saturates repeated terms after weighting", () => {
+  const index = buildHybridIndex([
+    { id: "one", title: "echo", aliases: ["echo echo"], summary: "echo", content: "echo echo" },
+    { id: "skip", content: "" },
+    { id: "two", title: "land", aliases: ["cold wind"], summary: "wind", content: "echo wind" },
+    { id: "three", title: "sea", aliases: ["cold tide"], summary: "tide", content: "sea tide" },
+  ]);
+  const result = searchHybridIndex(index, { queryText: "echo" });
+  const idf = Math.log(1 + 1.5 / 2.5);
+  assert.equal(result.queryTermIdfs.get("w:echo"), idf);
+  // All field lengths equal their respective averages. Weighted TF is 10 or 1.
+  assert.deepEqual(result.hits.map((hit) => hit.id), ["one", "two"]);
+  assert.equal(result.hits[0]?.bm25Score, idf * ((10 * 2.2) / 11.2));
+  assert.equal(result.hits[1]?.bm25Score, idf);
+});
+
+test("preserves metadata priority, alias boundaries and the optional bigram channel", () => {
+  const docs = [
+    { id: "a", title: "dock", aliases: ["south", "bay"], content: "harbor" },
+    { id: "z", title: "port", aliases: ["ＮＯＲＴＨ", "Harbor", "ＨＡＲＢＯＲ"], content: "dock" },
+    { id: "other", title: "天文台", aliases: ["east", "sea"], content: "tide" },
+  ];
+  for (const includeZhSubgrams of [true, false]) {
+    const index = buildHybridIndex(docs, { includeZhSubgrams });
+    const res = searchHybridIndex(index, { queryText: "north harbor" });
+    assert.equal(res.queryTermIdfs.has("p:north harbor"), false);
+    const strict = searchHybridIndex(index, { queryText: "harbor", mustInclude: ["north"] });
+    assert.equal(strict.mustIncludeStatus, "matched");
+    assert.deepEqual(strict.hits.map((hit) => hit.id), ["z"]);
+    assert.equal(searchHybridIndex(index, { queryText: "harbor" }).hits[0]?.id, "z");
+    const han = searchHybridIndex(index, { queryText: "天文台" });
+    assert.equal(han.hits[0]?.matchedSubgram, includeZhSubgrams);
+    assert.equal(han.hits[0]?.matchedWord, true);
+  }
+});
+
+test("uses whole Unicode code points for OOV bigrams and never crosses a Han run", () => {
+  const docs = [
+    { id: "name", aliases: ["𠀀𠀁𠀂"] },
+    { id: "gap", aliases: ["𠀀", "𠀁𠀂"] },
+    { id: "punctuation", title: "𠀀、𠀁𠀂" },
+  ];
+  const hits = searchDocuments(docs, { queryText: "𠀀𠀁" }).hits;
+  assert.deepEqual(hits.map((hit) => hit.id), ["name"]);
+  assert.equal(hits[0]?.matchedSubgram, true);
+  assert.equal(hits[0]?.kwicSnippet, "");
+});
+
+test("keeps weight-only coverage for a small glossary with a shared name", () => {
+  const docs = Array.from({ length: 8 }, (_, i) => ({
+    id: String(i),
+    title: "灯塔",
+  }));
+  const result = searchDocuments(docs, { queryText: "灯塔 孤星" });
+  assert.equal(result.bm25HitCount, docs.length);
+});

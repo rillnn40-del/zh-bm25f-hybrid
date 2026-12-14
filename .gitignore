@@ -7,3 +7,10 @@ coverage/
 *.log
 .DS_Store
 Thumbs.db
+
+# Benchmark data is downloaded/derived, never committed. Only the scripts and
+# provenance manifests' *generators* live in git; regenerate with
+# `npm run bench:prepare`. The sealed split lives outside the repo entirely.
+bench/data/
+bench/results/
+.scratch/

@@ -1,7 +1,7 @@
 import { buildKwicSnippet, DEFAULT_KWIC_WINDOW_CHARS } from "./kwic.ts";
 import {
-  addDocumentFieldTokens,
   DEFAULT_INCLUDE_ZH_SUBGRAMS,
+  forEachFieldToken,
   normalizeMustIncludeTerms,
   tokenizeQueryInternal,
 } from "./tokenizer.ts";
@@ -37,7 +37,6 @@ const METADATA_WEIGHT = 2;
 const FIELD_B = 0.5;
 const MIN_CORPUS_FOR_STATS = 15;
 const MAD_TO_SIGMA = 1.4826;
-const MIN_LEXICAL_INFO_MASS = 0.1;
 const SCORE_EPSILON = 1e-9;
 const PLAIN_BM25_B = 0.65;
 const PLAIN_BM25_CONTEXT_WEIGHT = 0.25;
@@ -56,19 +55,22 @@ interface Bm25Field {
   readonly weight: number;
   readonly b: number;
   readonly lengths: number[];
-  /** Interleaved `[docIdx, tf, ...]` per term. */
-  readonly postings: Map<string, number[]>;
   totalLength: number;
+}
+
+/** Each posting is a pair [docIdx * fieldCount + fieldIdx, tf], in ascending order. */
+type TermPostings = [docFreq: number, ...pairs: number[]];
+
+interface LexicalIndex {
+  readonly docCount: number;
+  readonly fields: readonly Bm25Field[];
+  readonly terms: ReadonlyMap<string, TermPostings>;
 }
 
 declare const hybridIndexBrand: unique symbol;
 
-interface InternalHybridIndex<TMeta> {
-  readonly docCount: number;
-  readonly includeZhSubgrams: boolean;
+interface InternalHybridIndex<TMeta> extends LexicalIndex {
   readonly _docs: readonly IndexedDocMeta<TMeta>[];
-  readonly _df: ReadonlyMap<string, number>;
-  readonly _fields: readonly Bm25Field[];
 }
 
 const INDEX_INTERNALS = new WeakMap<object, InternalHybridIndex<unknown>>();
@@ -95,60 +97,63 @@ function unwrapIndex<TMeta>(
 }
 
 function smoothedIdf(docCount: number, docFreq: number): number {
-  const effectiveDf = Math.max(1, docFreq);
-  return Math.log((docCount - effectiveDf + 0.5) / (effectiveDf + 0.5) + 1);
+  return Math.log((docCount - docFreq + 0.5) / (docFreq + 0.5) + 1);
 }
 
 function createField(weight: number, b: number): Bm25Field {
-  return { weight, b, lengths: [], postings: new Map(), totalLength: 0 };
+  return { weight, b, lengths: [], totalLength: 0 };
 }
 
-function indexField(
-  field: Bm25Field,
-  text: string,
+function indexDocument(
+  fields: readonly Bm25Field[],
+  terms: Map<string, TermPostings>,
+  normalizedTexts: readonly string[],
   includeZhSubgrams: boolean,
-  tfMap: Map<string, number>,
-  seenDocTerms: Set<string>,
 ): void {
-  tfMap.clear();
-  const length = addDocumentFieldTokens(text, includeZhSubgrams, tfMap);
-  const docIdx = field.lengths.length;
-  field.lengths.push(length);
-  field.totalLength += length;
-  const { postings } = field;
-  for (const [term, tf] of tfMap) {
-    seenDocTerms.add(term);
-    const list = postings.get(term);
-    if (list) {
-      list.push(docIdx, tf);
-    } else {
-      postings.set(term, [docIdx, tf]);
-    }
+  const docIdx = fields[0]!.lengths.length;
+  const firstSlot = docIdx * fields.length;
+  for (let fieldIdx = 0; fieldIdx < fields.length; fieldIdx += 1) {
+    const field = fields[fieldIdx]!;
+    const slot = firstSlot + fieldIdx;
+    const length = forEachFieldToken(
+      normalizedTexts[fieldIdx]!,
+      includeZhSubgrams,
+      (term) => {
+        const list = terms.get(term);
+        if (!list) {
+          terms.set(term, [1, slot, 1]);
+          return;
+        }
+        // Only the last posting can belong to the current document or field.
+        const lastSlot = list[list.length - 2]!;
+        if (lastSlot === slot) {
+          list[list.length - 1]! += 1;
+          return;
+        }
+        if (lastSlot < firstSlot) {
+          list[0] += 1;
+        }
+        list.push(slot, 1);
+      },
+    );
+    field.lengths.push(length);
+    field.totalLength += length;
   }
 }
 
-function buildDeduplicatedAliasText(
-  title: string,
-  aliases: readonly string[] | undefined,
-  skipSlashPrefixed: boolean,
+function normalizeAliases(
+  normTitle: string,
+  validAliases: readonly string[],
 ): string {
-  const normTitle = normalizeText(title).trim();
-  const seen = new Set<string>(normTitle.length > 0 ? [normTitle] : []);
+  const seen = new Set([normTitle.trim()]);
   const values: string[] = [];
-  for (const raw of aliases ?? []) {
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) {
-      continue;
-    }
-    if (skipSlashPrefixed && trimmed.startsWith("/")) {
-      continue;
-    }
-    const norm = normalizeText(trimmed);
+  for (const alias of validAliases) {
+    const norm = normalizeText(alias);
     if (seen.has(norm)) {
       continue;
     }
     seen.add(norm);
-    values.push(trimmed);
+    values.push(norm);
   }
   // Separate distinct aliases with newlines so cross-alias non-Han phrase pairs never form.
   return values.join("\n");
@@ -167,19 +172,21 @@ export function buildHybridIndex<TMeta = unknown>(
   const skipSlashPrefixed = options.skipSlashPrefixedAliases ?? true;
 
   const docs: IndexedDocMeta<TMeta>[] = [];
-  const df = new Map<string, number>();
-  const titleField = createField(METADATA_WEIGHT, FIELD_B);
-  const aliasField = createField(METADATA_WEIGHT, FIELD_B);
-  const summaryField = createField(METADATA_WEIGHT, FIELD_B);
-  const bodyField = createField(1, FIELD_B);
-  const tf = new Map<string, number>();
-  const seenDocTerms = new Set<string>();
+  const terms = new Map<string, TermPostings>();
+  const fields = [
+    createField(METADATA_WEIGHT, FIELD_B),
+    createField(METADATA_WEIGHT, FIELD_B),
+    createField(METADATA_WEIGHT, FIELD_B),
+    createField(1, FIELD_B),
+  ];
 
   for (const doc of documents) {
     const rawTitle = doc.title?.trim() ?? "";
     const validAliases = (doc.aliases ?? [])
       .map((raw) => raw.trim())
-      .filter((trimmed) => trimmed.length > 0 && !(skipSlashPrefixed && trimmed.startsWith("/")));
+      .filter(
+        (trimmed) => trimmed.length > 0 && !(skipSlashPrefixed && trimmed.startsWith("/")),
+      );
     const summary = doc.summary?.trim() ?? "";
     const content = doc.content?.trim() ?? "";
     if (
@@ -190,25 +197,23 @@ export function buildHybridIndex<TMeta = unknown>(
     ) {
       continue;
     }
-    const title = rawTitle || validAliases[0] || doc.id;
-    const aliases = buildDeduplicatedAliasText(title, validAliases, false);
-
-    seenDocTerms.clear();
-    indexField(titleField, title, includeZhSubgrams, tf, seenDocTerms);
-    indexField(aliasField, aliases, includeZhSubgrams, tf, seenDocTerms);
-    indexField(summaryField, summary, includeZhSubgrams, tf, seenDocTerms);
-    indexField(bodyField, content, includeZhSubgrams, tf, seenDocTerms);
-
-    for (const term of seenDocTerms) {
-      df.set(term, (df.get(term) ?? 0) + 1);
-    }
+    const normTitle = normalizeText(rawTitle || validAliases[0] || doc.id);
+    const normAliases = normalizeAliases(normTitle, validAliases);
+    const normSummary = normalizeText(summary);
+    const normContent = normalizeText(content);
+    indexDocument(
+      fields,
+      terms,
+      [normTitle, normAliases, normSummary, normContent],
+      includeZhSubgrams,
+    );
 
     docs.push({
       document: doc,
-      normTitle: normalizeText(title),
-      normAliases: normalizeText(aliases),
-      normSummary: normalizeText(summary),
-      normContent: normalizeText(content),
+      normTitle,
+      normAliases,
+      normSummary,
+      normContent,
       embedding:
         doc.embedding && doc.embedding.length > 0
           ? toFloat32Array(doc.embedding)
@@ -223,44 +228,25 @@ export function buildHybridIndex<TMeta = unknown>(
   });
   INDEX_INTERNALS.set(handle, {
     docCount: docs.length,
-    includeZhSubgrams,
     _docs: docs,
-    _df: df,
-    _fields: [titleField, aliasField, summaryField, bodyField],
+    terms,
+    fields,
   });
   return handle;
 }
 
-function accumulateWeightedFieldTf(
-  field: Bm25Field,
-  key: string,
-  isEligible: (docIdx: number) => boolean,
-  out: Map<number, number>,
-): void {
+function weightedFieldTf(field: Bm25Field, docIdx: number, tf: number): number {
   const { weight, b, lengths, totalLength } = field;
-  const postings = field.postings.get(key);
-  if (!postings || totalLength <= 0) {
-    return;
+  if (totalLength <= 0) {
+    return 0;
   }
   const avgLen = totalLength / lengths.length;
-  for (let i = 0; i < postings.length; i += 2) {
-    const docIdx = postings[i]!;
-    if (!isEligible(docIdx)) {
-      continue;
-    }
-    const tf = postings[i + 1]!;
-    const normDenom = 1 - b + b * (lengths[docIdx]! / avgLen);
-    const contrib = weight * (tf / (normDenom > SCORE_EPSILON ? normDenom : 1));
-    out.set(docIdx, (out.get(docIdx) ?? 0) + contrib);
-  }
+  const normDenom = 1 - b + b * (lengths[docIdx]! / avgLen);
+  return weight * (tf / (normDenom > SCORE_EPSILON ? normDenom : 1));
 }
 
 function computeBm25fScores(
-  snapshot: {
-    readonly docCount: number;
-    readonly _df: ReadonlyMap<string, number>;
-    readonly _fields: readonly Bm25Field[];
-  },
+  snapshot: LexicalIndex,
   queryTokens: readonly Bm25fQueryToken[],
   unitCount: number,
   isEligible: (docIdx: number) => boolean,
@@ -280,29 +266,39 @@ function computeBm25fScores(
     return { scores, strongDocIds, wordDocIds, subgramDocIds, termIdfs };
   }
 
-  const pseudoTf = new Map<number, number>();
   const matchedCoreMass = new Map<number, number>();
   const n = snapshot.docCount;
+  const fieldCount = snapshot.fields.length;
   const useIdfCoverage = n >= MIN_CORPUS_FOR_STATS;
   let totalCoreMass = 0;
 
   for (const token of queryTokens) {
-    const docFreq = snapshot._df.get(token.key) ?? 0;
+    const postings = snapshot.terms.get(token.key);
+    const docFreq = postings?.[0] ?? 0;
     const termFactor = token.weight * smoothedIdf(n, docFreq);
     const covMass = useIdfCoverage ? termFactor : token.weight;
     if (token.canTriggerStandalone && token.countsInCoverageDenom !== false) {
       totalCoreMass += covMass;
     }
-    if (docFreq === 0) {
+    if (!postings) {
       continue;
     }
     termIdfs.set(token.key, termFactor);
-    pseudoTf.clear();
-    for (const field of snapshot._fields) {
-      accumulateWeightedFieldTf(field, token.key, isEligible, pseudoTf);
-    }
     const isSubgram = token.key.startsWith("b:");
-    for (const [docIdx, tfHat] of pseudoTf) {
+    // Gather all fields for this document before applying BM25 saturation.
+    let i = 1;
+    while (i < postings.length) {
+      const docIdx = Math.floor(postings[i]! / fieldCount);
+      const firstSlot = docIdx * fieldCount;
+      let tfHat = 0;
+      do {
+        const field = snapshot.fields[postings[i]! - firstSlot]!;
+        tfHat += weightedFieldTf(field, docIdx, postings[i + 1]!);
+        i += 2;
+      } while (i < postings.length && postings[i]! < firstSlot + fieldCount);
+      if (tfHat === 0 || !isEligible(docIdx)) {
+        continue;
+      }
       if (token.canTriggerStandalone) {
         matchedCoreMass.set(
           docIdx,
@@ -321,11 +317,9 @@ function computeBm25fScores(
 
   if (totalCoreMass > SCORE_EPSILON) {
     const requiredCoverage = 1 / (Math.max(1, unitCount) + 1);
-    const minInfoMass = n >= MIN_CORPUS_FOR_STATS ? MIN_LEXICAL_INFO_MASS : 0;
     for (const [docIdx, matchedMass] of matchedCoreMass) {
       if (
         matchedMass > SCORE_EPSILON &&
-        matchedMass >= minInfoMass &&
         matchedMass / totalCoreMass >= requiredCoverage
       ) {
         strongDocIds.add(docIdx);
@@ -589,7 +583,7 @@ export function searchHybridIndex<TMeta = unknown>(
 
   const { tokens: queryTokens, unitCount } = tokenizeQueryInternal(
     cleanQuery,
-    internal.includeZhSubgrams,
+    index.includeZhSubgrams,
   );
   const {
     scores: bm25Scores,
@@ -858,10 +852,8 @@ export function scorePlainDocumentsBm25(args: {
   }
 
   const docIds: string[] = [];
-  const field = createField(1, PLAIN_BM25_B);
-  const df = new Map<string, number>();
-  const tfBuf = new Map<string, number>();
-  const seenDocTerms = new Set<string>();
+  const fields = [createField(1, PLAIN_BM25_B)];
+  const terms = new Map<string, TermPostings>();
 
   for (const doc of args.docs) {
     const text = doc.text.trim();
@@ -869,14 +861,10 @@ export function scorePlainDocumentsBm25(args: {
       continue;
     }
     docIds.push(doc.id);
-    seenDocTerms.clear();
-    indexField(field, text, includeZhSubgrams, tfBuf, seenDocTerms);
-    for (const term of seenDocTerms) {
-      df.set(term, (df.get(term) ?? 0) + 1);
-    }
+    indexDocument(fields, terms, [normalizeText(text)], includeZhSubgrams);
   }
 
-  const snapshot = { docCount: docIds.length, _fields: [field], _df: df };
+  const snapshot = { docCount: docIds.length, fields, terms };
   const score = (query: string) => {
     const { tokens, unitCount } = tokenizeQueryInternal(
       query,

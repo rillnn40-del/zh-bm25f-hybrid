@@ -1,0 +1,64 @@
+# 盲评基准（bench）
+
+给 `zh-bm25f-hybrid` 建一套**不看算法实现**的检索度量。改任何算法常数之前，先看这里的数字。
+
+数据与代码是分开的：`bench/data/` 与 `bench/results/` 被 `.gitignore` 排除，仓库里只提交**能重放出逐字节相同数据集**的准备脚本。
+
+## 环境
+
+需要 Node `>= 22.18`（直接跑 TS）。本机 PATH 默认是 Node 20，先把它切过去：
+
+```powershell
+$env:Path = "D:\Progran Files\nvm\v22.23.5;" + $env:Path
+```
+
+## 重建数据
+
+```powershell
+npm run bench:prepare
+```
+
+- `dev`：CMRC 2018 train（`ymcui/cmrc2018` GitHub 上的 SQuAD 格式原始 JSON，带 `title`），文档 = 段落，`title` = 维基条目名；另带 Wikidata 别名 bucket（30 条“别名 → 该条目全部段落”）。
+- `val`：CMRC 2018 dev（808 篇，150 条 `qa` + 40 条 `negative`）**合并** C-MTEB `DuRetrieval` 高混淆度子集（约 3,200 篇，200 条多相关文档 `web_qa` + 40 条 `negative`），让 `val` 既有结构化百科又有真实网页长尾查询，不会因 CMRC 单集饱和而失去区分度。
+- `sealed`：C-MTEB `T2Retrieval` + `T2Retrieval-qrels`，写到仓库**之外**的 `ZH_BENCH_SEALED_DIR`（默认 `D:\Progran Files\Dev\Projects\zh-bm25f-bench-sealed`）。已存在时默认不覆盖，`--force-sealed` 才重建。
+- 无答案查询的统一构造：抽出查询 → 把它们的全部相关文档从语料删掉 → `relevant: []`、`bucket: "negative"`。manifest 里注明了“近重复段落可能让少量负例仍可答”的噪声。
+- 种子固定；每个 manifest 记录上游 revision、种子、行数和每个文件的 SHA-256。上游数据一改，哈希就会变，不会悄悄换数据。
+
+## 三套数据的用途与纪律
+
+| split | 能看什么 | 用途 |
+|---|---|---|
+| `dev` | 汇总表 + `--show-failures` 的逐条明细（查询、期望 ID、实际前 10 名） | 日常开发、定位错例 |
+| `val` | **只看汇总表** | 判断改动是否真的更好。`--show-failures` 直接报错退出，结果 JSON 只留逐查询 RR 数值（供配对检验），不写查询文本与排名 |
+| `sealed` | 只看汇总表 | 只在发版前跑一次。**一旦看过错例就视为污染**，该封存集降级为 val，用新种子重抽 `sealed-v2` |
+
+纪律由代码强制执行（`bench/run.ts` 的 `parseArgs`），不是靠自觉：
+
+- `--split val --show-failures` → 退出码 2。
+- `--split sealed` 打分必须同时带 `--i-am-releasing`，并且只有设置环境变量 `ZH_BENCH_SEALED_ALLOW_SCORING=1` 才放行；每次打分都会向 `<sealed>/runs.log` 追加上时间、commit、引擎，用来统计封存集被用过几次。
+- `--split sealed --verify-only` 只校验文件存在、行数和 SHA-256，不打分。
+
+## 跑评测
+
+```powershell
+npm run bench -- --split dev --engines all
+npm run bench -- --split val --engines all
+npm run bench -- --split val --compare zhbm25f jieba-bm25
+npm run bench -- --split sealed --verify-only
+```
+
+- 引擎：`zhbm25f`、`minisearch:default`、`minisearch:segmenter`、`orama`、`jieba-bm25`。`all` 表示全部。
+- 对照实现一律默认参数，不做调参。
+- `--candidate <另一份 src/index.ts>`（或 `zhbm25f@<path>`）可对另一个 worktree 做 A/B，不需要在库里加实验开关。
+- 指标：正查询 R@5 / R@10 / MRR@10 / nDCG@10；负查询误召回率（返回 ≥ 1 条的比例）。没有拒答机制的引擎照实显示“无拒答机制”，不拿 100% 假装是数据问题。
+- 性能：建索引耗时 + 单查询 P50 / P95（先预热再取多轮）。
+- 结果 JSON 记录 git commit、引擎名与版本、`process.version`、`process.versions.icu` 与数据集 SHA-256，保证结果可比。
+
+## 以后接受一个算法改动的门槛
+
+1. 必须能用一句通用原理说清楚，不能针对单条查询特判。
+2. 在 `val` 上 ΔMRR@10 的 95% 置信区间（配对 bootstrap，10,000 次重采样）不跨 0。
+3. 无答案误召回率不恶化。
+4. 新增常数或分支，但提升不到 0.5 个百分点，或者胜负接近五五开的，一律拒收。
+
+对着失败样例逐条改常数就是过拟合，上面四条就是为了挡住它。
