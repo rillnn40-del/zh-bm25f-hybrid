@@ -232,17 +232,50 @@ test("unseen words use smoothed df=0 without adding phantom score terms", () => 
   assert.equal(scorePlainDocumentsBm25({ docs: unique, queryText }).length, 5);
 });
 
-test("a high-frequency seam alone cannot cover a missing dictionary word", () => {
-  const glueDocs = [
+test("a rare orphan seam survives unseen modifiers without admitting glue or dictionary bridges", () => {
+  const index = buildHybridIndex([
     ...Array.from({ length: 30 }, (_, i) => ({
       id: `bg_${i}`,
-      content: `这是第${i}位港务人员，他的尾巴垂在身后。`,
+      title: `常驻角色${i}`,
+      content: `这是第${i}位港务人员，留着普通短发，身穿制服，他的尾巴或者腰带垂在身后，平日负责港口巡逻。`,
     })),
-    { id: "glue_only", content: "他在旧仓库的尾端放置了木箱。" },
-  ];
-  const glueIndex = buildHybridIndex(glueDocs);
-  const glueRes = searchHybridIndex(glueIndex, { queryText: "的尾巴", limit: 40 });
-  assert.equal(glueRes.hits.some((h) => h.id === "glue_only"), false);
+    {
+      id: "dragon",
+      title: "白曜",
+      content: "性别：男，身高188cm，留着黑色与白色相间长发，生有一条修长的白色龙尾。",
+    },
+    {
+      id: "glue",
+      title: "杂役档案",
+      content: "他在旧仓库的尾端放置了木箱与绳索，未配备任何饰品。",
+    },
+    {
+      id: "law",
+      title: "帝国法学典籍",
+      content: "本书系统论述近代法学原则与条约解释，与任何奇幻法术或校舍无关。",
+    },
+  ]);
+  const search = (queryText: string) =>
+    searchHybridIndex(index, { queryText, queryEmbedding: null, limit: 40 });
+  assert.ok(search("龙尾巴").hits.some((hit) => hit.id === "dragon"));
+  const multi = search("黑白 头发 龙尾巴 男性 高挑");
+  assert.deepEqual(multi.hits.map((hit) => hit.id), ["dragon"]);
+  assert.equal(multi.queryTermIdfs.get("b:龙尾"), 0.85 * Math.log(34 / 1.5));
+  assert.ok(!search("魔法学院").hits.some((hit) => hit.id === "law"));
+  const glue = search("的尾巴");
+  assert.equal(glue.bm25HitCount, 30);
+  assert.ok(!glue.hits.some((hit) => hit.id === "glue"));
+  assert.ok(glue.queryTermIdfs.has("b:的尾"));
+});
+
+test("a seam in half the corpus cannot independently qualify a plain document", () => {
+  const docs = Array.from({ length: 16 }, (_, i) => ({
+    id: String(i),
+    text: i === 0 ? "他的尾端" : i < 8 ? "他的尾巴" : "尾巴",
+  }));
+  const hits = scorePlainDocumentsBm25({ docs, queryText: "的尾巴" });
+  assert.equal(hits.length, 15);
+  assert.ok(!hits.some((hit) => hit.id === "0"));
 });
 
 test("counts each document once across fields and saturates repeated terms after weighting", () => {

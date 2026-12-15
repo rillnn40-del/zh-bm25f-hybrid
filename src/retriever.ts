@@ -285,13 +285,19 @@ function computeBm25fScores(
     const postings = snapshot.terms.get(token.key);
     const docFreq = postings?.[0] ?? 0;
     const termFactor = token.weight * smoothedIdf(n, docFreq);
-    const covMass = useIdfCoverage ? termFactor : token.weight;
+    const coreMass = useIdfCoverage ? termFactor : token.weight;
     if (token.canTriggerStandalone && token.countsInCoverageDenom !== false) {
-      totalCoreMass += covMass;
+      totalCoreMass += coreMass;
     }
     if (!postings) {
       continue;
     }
+    // An alternate seam adds evidence only to the numerator. Use its positive
+    // log odds of absence vs presence: rare seams discriminate, common ones
+    // still affect rank. Postings guarantee df > 0, so no smoothing is needed.
+    const matchedMass = useIdfCoverage && token.countsInCoverageDenom === false
+      ? token.weight * Math.log(Math.max(1, (n - docFreq) / docFreq))
+      : coreMass;
     termIdfs.set(token.key, termFactor);
     const isSubgram = token.key.startsWith("b:");
     // Gather all fields for this document before applying BM25 saturation.
@@ -308,10 +314,10 @@ function computeBm25fScores(
       if (tfHat === 0 || !isEligible(docIdx)) {
         continue;
       }
-      if (token.canTriggerStandalone) {
+      if (token.canTriggerStandalone && matchedMass > 0) {
         matchedCoreMass.set(
           docIdx,
-          (matchedCoreMass.get(docIdx) ?? 0) + covMass,
+          (matchedCoreMass.get(docIdx) ?? 0) + matchedMass,
         );
       }
       if (isSubgram) {
