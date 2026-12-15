@@ -126,6 +126,7 @@ interface ZhModule {
     readonly endpoint: { readonly baseUrl: string; readonly model: string } | null;
     readonly minRelevanceScore?: number;
     readonly relativeMinRatio?: number;
+    readonly fusion?: "raw" | "joint";
     readonly stage1RankBonus?: boolean;
     readonly fetchImpl?: typeof fetch;
   }): Promise<{ readonly items: readonly { readonly id: string }[] }>;
@@ -612,6 +613,7 @@ export async function createZhHybridAdapter(options: {
           candidates,
           topN: k,
           endpoint: { baseUrl: "https://cached.local/v1", model: rerankModel },
+          ...(usePriors ? { fusion: "joint" as const } : {}),
           ...(tune.rerankMinScore !== undefined
             ? { minRelevanceScore: tune.rerankMinScore }
             : {}),

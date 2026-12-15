@@ -42,6 +42,7 @@ const METADATA_WEIGHT = 2;
 const FIELD_B = 0.5;
 const MIN_CORPUS_FOR_STATS = 15;
 const MAD_TO_SIGMA = 1.4826;
+const MIN_LEXICAL_INFO_MASS = 0.1;
 const SCORE_EPSILON = 1e-9;
 const PLAIN_BM25_B = 0.65;
 const PLAIN_BM25_CONTEXT_WEIGHT = 0.25;
@@ -103,7 +104,9 @@ function unwrapIndex<TMeta>(
 }
 
 function smoothedIdf(docCount: number, docFreq: number): number {
-  return Math.log((docCount - docFreq + 0.5) / (docFreq + 0.5) + 1);
+  // Clamp unseen terms to df = 1 so they match a 1-in-N entity instead of exceeding df = 1.
+  const effectiveDf = Math.max(1, docFreq);
+  return Math.log((docCount - effectiveDf + 0.5) / (effectiveDf + 0.5) + 1);
 }
 
 function createField(weight: number, b: number): Bm25Field {
@@ -329,9 +332,14 @@ function computeBm25fScores(
 
   if (totalCoreMass > SCORE_EPSILON) {
     const requiredCoverage = 1 / (Math.max(1, unitCount) + 1);
+    const minInfoMass =
+      n >= MIN_CORPUS_FOR_STATS && totalCoreMass >= MIN_LEXICAL_INFO_MASS
+        ? MIN_LEXICAL_INFO_MASS
+        : 0;
     for (const [docIdx, matchedMass] of matchedCoreMass) {
       if (
         matchedMass > SCORE_EPSILON &&
+        matchedMass >= minInfoMass &&
         matchedMass / totalCoreMass >= requiredCoverage
       ) {
         strongDocIds.add(docIdx);

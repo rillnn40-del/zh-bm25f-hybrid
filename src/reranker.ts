@@ -3,6 +3,7 @@ import type {
   RerankCandidateInput,
   RerankDegradedReason,
   RerankEndpointConfig,
+  RerankFusionMode,
   RerankOrderedItem,
   RerankResult,
 } from "./types.ts";
@@ -198,9 +199,11 @@ export function formatRerankDocument(args: {
  * `POST /rerank` endpoint. Fails open to Stage-1 ordering on timeout, abort, HTTP error,
  * or malformed/out-of-range payloads.
  *
- * With complete normalized stage1Score inputs, verify the leading answer and use
- * relative fused scores to retain supporting documents. Otherwise filter each
- * raw probability independently. Logits always bypass both gates and fusion.
+ * Defaults to raw reranker probability mode (`fusion: "raw"`): candidates must clear
+ * `max(minRelevanceScore, topScore * relativeMinRatio)` and order strictly by raw `score`
+ * (or reciprocal Stage-1 rank bonus when `stage1RankBonus: true`). Pass `fusion: "joint"`
+ * alongside complete normalized `[0, 1]` `stage1Score` priors to opt into `2 * stage1Score + score`
+ * joint ranking; logits always bypass probability gating and fusion.
  */
 export async function rerankCandidates(args: {
   readonly query: string;
@@ -208,15 +211,16 @@ export async function rerankCandidates(args: {
   readonly topN: number;
   readonly endpoint: RerankEndpointConfig | null;
   readonly timeoutMs?: number;
-  /** Absolute reranker floor for the joint winner, or each item without priors. */
+  /** Absolute reranker floor for each item in raw mode, or required minimum for at least one candidate in joint mode. */
   readonly minRelevanceScore?: number;
   readonly relativeMinRatio?: number;
   /** Allow verifying a lone candidate (e.g. a vector-only hit susceptible to false positives). */
   readonly verifySingleCandidate?: boolean;
+  /** Ranking mode: `"raw"` (default) ignores `stage1Score`; `"joint"` requires complete `[0, 1]` `stage1Score` priors. */
+  readonly fusion?: RerankFusionMode;
   /**
-   * When `true`, weight surviving `[0, 1]` candidates by `score * (1 + 1 / (stage1Index + 1))`
-   * to favor Stage-1 rank. Explicit true or false selects the legacy per-item
-   * filtering path, ignoring any stage1Score inputs.
+   * When `true` in `"raw"` mode, weight surviving `[0, 1]` candidates by `score * (1 + 1 / (stage1Index + 1))`
+   * to favor Stage-1 rank (default `false`). Ignored when `fusion: "joint"` is active.
    */
   readonly stage1RankBonus?: boolean;
   readonly signal?: AbortSignal;
@@ -355,7 +359,7 @@ export async function rerankCandidates(args: {
         : DEFAULT_RERANK_RELATIVE_MIN_RATIO;
     const topScore = Math.max(...bestByIndex.values());
     const joint =
-      args.stage1RankBonus === undefined &&
+      args.fusion === "joint" &&
       sliced.every(
         ({ stage1Score }) =>
           typeof stage1Score === "number" && stage1Score >= 0 && stage1Score <= 1,
@@ -368,17 +372,26 @@ export async function rerankCandidates(args: {
       scored.sort(
         (a, b) => priority(b) - priority(a) || b.score - a.score || a.index - b.index,
       );
-      const winner = scored[0]!;
-      const cutoff = priority(winner) * relativeRatio;
-      const kept = winner.score < minScore
+      // Only abstain when every candidate falls below minScore; never let a low-r
+      // Stage-1 false positive block a passing candidate or lead ahead of it.
+      const anchor = scored.find((item) => item.score >= minScore);
+      const kept = !anchor
         ? []
-        : scored.filter((item) => priority(item) >= cutoff);
+        : (() => {
+            const anchorPriority = priority(anchor);
+            const cutoff = anchorPriority * relativeRatio;
+            return scored.filter(
+              (item) =>
+                priority(item) >= cutoff &&
+                (item.score >= minScore || priority(item) <= anchorPriority),
+            );
+          })();
       return {
         applied: true,
         items: kept.slice(0, effectiveTopN),
         degradedReason: null,
         abstained: kept.length === 0,
-        lowConfidence: kept.length > 0 && winner.score < DEFAULT_RERANK_LOW_CONFIDENCE_CEILING,
+        lowConfidence: kept.length > 0 && anchor!.score < DEFAULT_RERANK_LOW_CONFIDENCE_CEILING,
         filteredOutCount: scored.length - kept.length,
       };
     }

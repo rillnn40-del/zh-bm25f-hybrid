@@ -215,20 +215,31 @@ test("allows a shared alias to stand alone even when its IDF is very small", () 
   assert.equal(searchHybridIndex(index, { queryText: "灯塔 孤星" }).bm25HitCount, 0);
 });
 
-test("counts unseen words at zero document frequency in the coverage denominator", () => {
+test("counts unseen words clamped at df=1 in the coverage denominator and rejects high-df glue seams", () => {
   const docs = Array.from({ length: 15 }, (_, i) => ({
     id: String(i),
-    text: i < 4 ? "harbor" : "inland",
+    text: i < 5 ? "harbor" : "inland",
   }));
-  // For U=2, a lone match needs twice its IDF to cover the missing term.
-  // 2 log(16/4.5) lies between log(16/1.5) and log(16/0.5).
+  // Unseen words weigh as df=1 rather than exceeding a unique 1-in-N entity,
+  // still blocking high-df single-term coincidences (5/15 < 1/3 share of 1+missing).
   const queryText = "harbor unknown";
   assert.deepEqual(scorePlainDocumentsBm25({ docs, queryText }), []);
   const index = buildHybridIndex(docs.map(({ id, text }) => ({ id, content: text })));
   const result = searchHybridIndex(index, { queryText });
   assert.equal(result.bm25HitCount, 0);
   assert.equal(result.queryTermIdfs.has("w:unknown"), false);
-  assert.equal(searchHybridIndex(index, { queryText: "harbor" }).bm25HitCount, 4);
+  assert.equal(searchHybridIndex(index, { queryText: "harbor" }).bm25HitCount, 5);
+
+  const glueDocs = [
+    ...Array.from({ length: 30 }, (_, i) => ({
+      id: `bg_${i}`,
+      content: `这是第${i}位港务人员，他的尾巴垂在身后。`,
+    })),
+    { id: "glue_only", content: "他在旧仓库的尾端放置了木箱。" },
+  ];
+  const glueIndex = buildHybridIndex(glueDocs);
+  const glueRes = searchHybridIndex(glueIndex, { queryText: "的尾巴", limit: 40 });
+  assert.equal(glueRes.hits.some((h) => h.id === "glue_only"), false);
 });
 
 test("counts each document once across fields and saturates repeated terms after weighting", () => {

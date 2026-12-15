@@ -209,13 +209,18 @@ test("rerankWithLocalOverlap provides deterministic offline ranking", () => {
   assert.equal(res.items[0]?.id, "y");
 });
 
-function scoredRequest(scores: number[], priors: (number | undefined)[]) {
+function scoredRequest(
+  scores: number[],
+  priors: (number | undefined)[],
+  fusion: "raw" | "joint" = "joint",
+) {
   return {
     query: "north harbor",
     candidates: priors.map((stage1Score, i) => ({
       id: String(i), text: `document ${i}`, stage1Score,
     })),
     topN: priors.length,
+    fusion,
     endpoint: { baseUrl: "https://rerank.example.test/v1", model: "test" },
     fetchImpl: async () => Response.json({
       results: scores.map((relevance_score, index) => ({ index, relevance_score })),
@@ -223,7 +228,7 @@ function scoredRequest(scores: number[], priors: (number | undefined)[]) {
   };
 }
 
-test("uses normalized stage-one evidence to retain corroborated tail results and report raw scores", async () => {
+test("uses normalized stage-one evidence to retain corroborated tail results and ignores stage1Score by default", async () => {
   const args = scoredRequest([0.6, 0.85, 0.03, 0.01], [1, 0.8, 0.7, 0]);
   const res = await rerankCandidates(args);
   assert.deepEqual(res.items.map((item) => [item.id, item.score]), [
@@ -231,11 +236,15 @@ test("uses normalized stage-one evidence to retain corroborated tail results and
   ]);
   assert.equal(res.filteredOutCount, 1);
   assert.equal(res.lowConfidence, false);
-  const raw = await rerankCandidates({ ...args, stage1RankBonus: false });
-  assert.deepEqual(raw.items.map((item) => item.id), ["1", "0"]);
+  const defaultRaw = await rerankCandidates(
+    scoredRequest([0.6, 0.85, 0.03, 0.01], [1, 0.8, 0.7, 0], "raw"),
+  );
+  assert.deepEqual(defaultRaw.items.map((item) => item.id), ["1", "0"]);
+  const omittedFusion = await rerankCandidates({ ...args, fusion: undefined });
+  assert.deepEqual(omittedFusion.items.map((item) => item.id), ["1", "0"]);
 });
 
-test("rejects weak evidence even with a high prior and supports retrieval without abstention", async () => {
+test("rejects weak evidence only when every candidate falls below floor and supports retrieval without abstention", async () => {
   const args = scoredRequest([0.05, 0.03], [1, 0.8]);
   const res = await rerankCandidates(args);
   assert.equal(res.abstained, true);
@@ -254,10 +263,12 @@ test("falls back to raw order for incomplete or invalid priors and unbounded log
   assert.deepEqual(logits.items.map((item) => item.score), [0.1, -1]);
 });
 
-test("joint filtering verifies the fused winner and applies the relative gate to its priority", async () => {
-  const rejected = await rerankCandidates(scoredRequest([0.01, 0.6], [1, 0.1]));
-  assert.equal(rejected.abstained, true);
-  assert.equal(rejected.filteredOutCount, 2);
+test("joint filtering anchors on the first passing candidate instead of letting a low-r prior abstain", async () => {
+  const rescued = await rerankCandidates(scoredRequest([0.01, 0.6], [1, 0.1]));
+  assert.equal(rescued.abstained, false);
+  assert.deepEqual(rescued.items.map((h) => [h.id, h.score]), [["1", 0.6]]);
+  assert.equal(rescued.filteredOutCount, 1);
+
   const below = await rerankCandidates({
     ...scoredRequest([0.3, 0.25, 0.24], [0.85, 0.375, 0.375]),
     relativeMinRatio: 0.5,

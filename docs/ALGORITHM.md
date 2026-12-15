@@ -50,7 +50,7 @@ $$
 \frac{M_{\text{matched}}}{M_{\text{total}}} \ge \frac{1}{\max(1, U) + 1}
 $$
 
-未见词项按 $df_t = 0$ 计入分母 $M_{\text{total}}$，平滑项已经保证 IDF 有限。它们不产生排序分数，也不出现在返回的 `queryTermIdfs` 中。相比 0.1.0，包含未见词的混合查询可能少召回部分匹配，单独查询常见别名则不再受固定的 `0.1` 质量下限限制。
+未见词项在参与分母 $M_{\text{total}}$ 计算时将 $df_t$ 钳制在 $\max(1, df_t)$（与单文档独有词项同权，避免在中小语料上比 $df=1$ 实体高出一段），不产生排序分数，也不出现在返回的 `queryTermIdfs` 中。当语料数 $N \ge 15$ 且查询自身信息量 $M_{\text{total}} \ge 0.1$ 时，命中质量还须满足 $M_{\text{matched}} \ge 0.1$，以过滤高频虚字接缝擦边误召回；当整条查询本身总信息量不足 $0.1$（例如小语料中多条文档共享同一短别名）时，则豁免该绝对下限。
 
 覆盖率用于筛选词面候选。删除相关文档后，同主题段落仍可能通过覆盖要求。纯词面检索时，默认 RSF 会把首位分数归一到 1，不能用这个分数判断问题是否有答案。
 
@@ -111,10 +111,10 @@ $$
 P_i = s_i \cdot \left(1 + \frac{1}{\text{rank}_1(i)}\right)
 $$
 
-- **联合重排**。将每条候选的归一化 RSF 分数传给 `stage1Score`，并省略 `stage1RankBonus`。只要有一条缺失或不在 $[0,1]$ 内，整批退回原始分数模式。显式设置 `stage1RankBonus`（包括 `false`）也选择原始模式。不应把 RRF、未归一的 BM25 或其他任意分数当作 RSF 传入。
+- **联合重排（显式开启 `fusion: "joint"`）**。默认模式（`fusion: "raw"` 或省略）即使候选带有 `stage1Score` 也会忽略它，直接走上述原始分数模式。只有显式传入 `fusion: "joint"` 且每条候选都带有 `[0,1]` 内的归一化 RSF 分数 `stage1Score` 时才启用联合重排；任意一条缺失或越界会整批退回原始分数模式（应传入归一化 RSF 分数，不要把 RRF 或未归一 BM25 当作 `stage1Score`）。
 
-  令 $S_i$ 为一阶段分数，$r_i$ 为重排器原始概率，联合优先级 $P_i=2S_i+r_i$。先按 $P_i$ 降序排列，同分时依次比较原始概率和一阶段名次。绝对门槛 `minRelevanceScore`（默认 0.15）检查联合第一名的 $r_i$。若不通过则整题拒答，即使其他文档的原始概率更高。若通过，保留 $P_i\ge 0.28P_{\max}$ 的支持文档，比例由 `relativeMinRatio` 控制。因此尾部文档的原始概率可以低于 0.15。联合第一名原始概率低于 0.35 时，非空结果标为 `lowConfidence`。
+  令 $S_i$ 为一阶段分数，$r_i$ 为重排器原始概率，联合优先级 $P_i=2S_i+r_i$。先按 $P_i$ 降序排列，同分时依次比较原始概率和一阶段名次。仅当**所有候选的原始概率均低于 `minRelevanceScore`（默认 `0.15`）** 时才整题拒答（`abstained = true`）；若存在过线候选，则取联合排序中第一条满足 $r \ge \text{minRelevanceScore}$ 的条目作为锚点 `anchor`，保留满足 $P_i \ge \text{relativeMinRatio} \cdot P(\text{anchor})$ 且不以未过线分数抢在 `anchor` 前面的支持文档。当 `anchor` 的原始概率低于 `0.35` 时标记 `lowConfidence`。
 
-  `stage1Score` 仅在本地使用。返回的 `score` 始终保留重排器的原始值，调用方应保留 `items` 顺序。只需要排序时可设 `minRelevanceScore: 0`，这会失去绝对拒答能力。需要逐条满足绝对下限的应用请保留原始模式。默认仅有一条候选时两种模式都直接返回，显式传入 `verifySingleCandidate: true` 可启用单条验证。
+  `stage1Score` 仅在本地使用。返回的 `score` 始终保留重排器的原始值，调用方应保留 `items` 顺序。只需要排序时可设 `minRelevanceScore: 0`，这会失去绝对拒答能力；需要逐条满足绝对下限的应用请保持默认原始模式。默认仅有一条候选时两种模式都直接返回，显式传入 `verifySingleCandidate: true` 可启用单条验证。
 
 - **无界 Logit 分数**。检测到超出 $[0,1]$ 范围的分数时，跳过两种概率过滤及融合，直接按原分降序排列。

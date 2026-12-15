@@ -89,12 +89,12 @@ const stage1 = searchHybridIndex(index, {
   limit: 20,
 });
 
-// 二阶段重排：把标题、别名、最相关的 KWIC 片段和正文开头打包到 650 字符以内
+// 二阶段重排：默认走原始分数模式；需联合重排时再显式传入 fusion: "joint" 与 stage1Score
 const stage2 = await rerankCandidates({
   query: "潮汐观测设备",
   candidates: stage1.hits.map((hit) => ({
     id: hit.id,
-    stage1Score: hit.score, // 可选，传入默认 RSF 分数以启用联合重排
+    stage1Score: hit.score, // 仅在显式开启 fusion: "joint" 时生效
     text: formatRerankDocument({
       title: hit.document.title ?? hit.id,
       aliases: hit.document.aliases,
@@ -104,6 +104,7 @@ const stage2 = await rerankCandidates({
     }),
   })),
   topN: 5,
+  // fusion: "joint", // 可选：显式启用一阶段 RSF + 重排器联合排序
   endpoint: {
     baseUrl: "https://api.example.com/v1",
     model: "bge-reranker-v2-m3",
@@ -115,7 +116,7 @@ const stage2 = await rerankCandidates({
 
 ## 适用范围与注意事项
 
-- **兼容性**。显式指定 `convexVectorAlpha: 0.2` 可使用旧的固定线性权重。重排时省略 `stage1Score` 沿用原有逐条过滤。联合重排检查第一名能否通过绝对门槛，再按相对融合分保留支持文档。返回的 `score` 是模型原始值，请保留 `items` 的顺序。
+- **兼容性**。显式指定 `convexVectorAlpha: 0.2` 可使用旧的固定线性权重。重排默认走原始分数模式（`fusion: "raw"`），需要联合重排时请显式传 `fusion: "joint"` 并为每条候选传入归一化 RSF `stage1Score`。联合模式仅在所有候选均低于 `minRelevanceScore` 时拒答，返回的 `score` 仍为模型原始值。
 - **规模定位**：专为**几十到几千条**文本在内存里做精确计算而设计；数十万篇以上文档建议改用磁盘索引或专用搜索引擎。
 - **语言范围**：针对**中文与中英混合语料**设计与评测，未对日语和韩语做专项适配。
 - **ICU 版本**：分词边界依赖运行环境内置的 `Intl.Segmenter("zh-CN")`，不同 Node / 浏览器大版本的切词细节可能略有差异；目前索引纯内存构建，不序列化到磁盘。

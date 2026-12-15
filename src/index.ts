@@ -49,6 +49,7 @@ export type {
   RerankCandidateInput,
   RerankDegradedReason,
   RerankEndpointConfig,
+  RerankFusionMode,
   RerankOrderedItem,
   RerankResult,
   SearchDocument,

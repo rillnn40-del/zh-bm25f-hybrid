@@ -112,10 +112,12 @@ export type RerankDegradedReason =
   | "invalid_response"
   | null;
 
+export type RerankFusionMode = "raw" | "joint";
+
 export interface RerankCandidateInput {
   readonly id: string;
   readonly text: string;
-  /** Pass the normalized RSF hit score for every candidate to opt into joint ranking. */
+  /** Normalized Stage-1 RSF score in `[0, 1]`, used only when `fusion: "joint"` is enabled. */
   readonly stage1Score?: number;
 }
 
