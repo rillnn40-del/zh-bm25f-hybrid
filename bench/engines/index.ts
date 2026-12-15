@@ -496,6 +496,7 @@ export async function createZhHybridAdapter(options: {
   readonly label: string;
   readonly version: string;
   readonly withRerank: boolean;
+  readonly rawRerank?: boolean;
   readonly tune?: HybridTuneOptions;
 }): Promise<EngineAdapter> {
   const module = (await importSource(options.sourcePath)) as ZhModule;
@@ -511,7 +512,7 @@ export async function createZhHybridAdapter(options: {
   let docsById = new Map<string, CorpusDoc>();
   const strategy = tune.strategy ?? "rsf";
   const stage1Limit = 40;
-  const usePriors = strategy === "rsf" && tune.stage1RankBonus === undefined;
+  const usePriors = !options.rawRerank && strategy === "rsf" && tune.stage1RankBonus === undefined;
   const notes = [
     `embed=${embedModel} (${embCache.dim}d)`,
     `strategy=${strategy}`,
@@ -523,7 +524,7 @@ export async function createZhHybridAdapter(options: {
           `rerank=${rerankModel} (cached)`,
           ...(tune.rerankMinScore !== undefined ? [`minScore=${tune.rerankMinScore}`] : []),
           ...(tune.rerankRelativeRatio !== undefined ? [`relRatio=${tune.rerankRelativeRatio}`] : []),
-          usePriors ? "stage1Score=rsf" : `stage1Bonus=${String(tune.stage1RankBonus ?? false)}`,
+          usePriors ? "fusion=joint" : `fusion=raw; stage1Bonus=${String(tune.stage1RankBonus ?? false)}`,
         ]
       : []),
   ];
@@ -677,36 +678,25 @@ export async function resolveEngines(
       adapters.push(await createDenseAdapter(selection.split, embedModel));
       continue;
     }
-    if (name === "zhbm25f:hybrid" || name === "zhbm25f:hybrid+rerank") {
-      adapters.push(
-        await createZhHybridAdapter({
-          split: selection.split,
-          sourcePath: join(REPO_ROOT, "src", "index.ts"),
-          label: name,
-          version: await defaultZhBm25fVersion(),
-          withRerank: name === "zhbm25f:hybrid+rerank",
-          ...(selection.hybridTune ? { tune: selection.hybridTune } : {}),
-        }),
-      );
-      continue;
-    }
+    const at = name.indexOf("@");
+    const engine = at < 0 ? name : name.slice(0, at);
     if (
-      name.startsWith("zhbm25f:hybrid@") ||
-      name.startsWith("zhbm25f:hybrid+rerank@")
+      engine === "zhbm25f:hybrid" ||
+      engine === "zhbm25f:hybrid+rerank" ||
+      engine === "zhbm25f:hybrid+raw"
     ) {
-      const isRerank = name.startsWith("zhbm25f:hybrid+rerank@");
-      const prefix = isRerank ? "zhbm25f:hybrid+rerank@" : "zhbm25f:hybrid@";
-      const path = name.slice(prefix.length);
-      if (!path) {
-        throw new Error(`${prefix}<path> requires a path to another src/index.ts`);
+      const sourcePath = at < 0 ? join(REPO_ROOT, "src", "index.ts") : name.slice(at + 1);
+      if (!sourcePath) {
+        throw new Error(`${engine}@<path> requires a path to another src/index.ts`);
       }
       adapters.push(
         await createZhHybridAdapter({
           split: selection.split,
-          sourcePath: path,
+          sourcePath,
           label: name,
-          version: "external",
-          withRerank: isRerank,
+          version: at < 0 ? await defaultZhBm25fVersion() : "external",
+          withRerank: engine !== "zhbm25f:hybrid",
+          rawRerank: engine === "zhbm25f:hybrid+raw",
           ...(selection.hybridTune ? { tune: selection.hybridTune } : {}),
         }),
       );
@@ -757,7 +747,7 @@ export async function resolveEngines(
       continue;
     }
     throw new Error(
-      `unknown engine "${name}" (known: ${KNOWN_ENGINES.join(", ")}, ${HYBRID_ENGINES.filter((e) => e !== "zhbm25f").join(", ")}, all, all-hybrid, candidate)`,
+      `unknown engine "${name}" (known: ${KNOWN_ENGINES.join(", ")}, ${HYBRID_ENGINES.filter((e) => e !== "zhbm25f").join(", ")}, zhbm25f:hybrid+raw, all, all-hybrid, candidate)`,
     );
   }
   return adapters;

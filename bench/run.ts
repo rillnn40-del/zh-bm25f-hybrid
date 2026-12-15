@@ -77,9 +77,9 @@ function usage(): string {
     "",
     "  --split <name>             dev | val | oov | sealed",
     "  --engines <list>           comma list, 'all', or 'all-hybrid'",
-    `                             (${KNOWN_ENGINES.join(", ")}, dense, zhbm25f:hybrid, zhbm25f:hybrid+rerank)`,
+    `                             (${KNOWN_ENGINES.join(", ")}, dense, zhbm25f:hybrid, zhbm25f:hybrid+rerank, zhbm25f:hybrid+raw)`,
     "  --candidate <path>         another src/index.ts, run as 'candidate'",
-    "  --compare <A> <B>          paired RR@10 comparison (10k bootstrap, fixed seed)",
+    "  --compare <A> <B>          paired R@10 and MRR@10 (10k bootstrap, fixed seed)",
     "  --show-failures            dev only: print per-query failures",
     "  --fast                     one pass without warmup, writes to results/fast/",
     "  --verify-only              sealed only: check files, counts and SHA-256",
@@ -628,20 +628,20 @@ function printComparison(runA: EngineRun, runB: EngineRun): void {
     .map((outcome) => ({ a: outcome, b: byIdB.get(outcome.queryId) }))
     .filter((pair): pair is { a: QueryOutcome; b: QueryOutcome } => pair.b !== undefined);
 
-  const a = pairs.map((pair) => pair.a.rr10);
-  const b = pairs.map((pair) => pair.b.rr10);
-  const sign = signTest(a, b);
-  const bootstrap = pairedBootstrap(a, b, { seed: COMPARE_SEED, resamples: 10_000 });
-
   console.log("");
   console.log(`[compare ${runA.engine.name} vs ${runB.engine.name}] n=${pairs.length}`);
-  console.log(`  wins / ties / losses (RR@10): ${sign.wins} / ${sign.ties} / ${sign.losses}`);
-  console.log(`  sign test p = ${sign.pValue.toFixed(4)}`);
-  console.log(
-    `  ΔMRR@10 = ${bootstrap.delta.toFixed(4)} ` +
-      `[${bootstrap.lower.toFixed(4)}, ${bootstrap.upper.toFixed(4)}] ` +
-      `(${(bootstrap.confidence * 100).toFixed(0)}% bootstrap, ${bootstrap.resamples} resamples)`,
-  );
+  for (const [key, label] of [["recall10", "R@10"], ["rr10", "MRR@10"]] as const) {
+    const a = pairs.map((pair) => pair.a[key]);
+    const b = pairs.map((pair) => pair.b[key]);
+    const sign = signTest(a, b);
+    const ci = pairedBootstrap(a, b, { seed: COMPARE_SEED, resamples: 10_000 });
+    console.log(`  wins / ties / losses (${label}): ${sign.wins} / ${sign.ties} / ${sign.losses}`);
+    console.log(`  sign test p = ${sign.pValue.toFixed(4)}`);
+    console.log(
+      `  Δ${label} = ${ci.delta.toFixed(6)} [${ci.lower.toFixed(6)}, ${ci.upper.toFixed(6)}] ` +
+        `(${(ci.confidence * 100).toFixed(0)}% bootstrap, ${ci.resamples} resamples)`,
+    );
+  }
 }
 
 function printFailures(

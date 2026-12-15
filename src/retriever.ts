@@ -32,17 +32,13 @@ export const DEFAULT_ACTIVE_VECTOR_ONLY_MIN_COSINE = 0.38;
 export const DEFAULT_ACTIVE_VECTOR_ONLY_MIN_Z_SCORE = 2.5;
 export const DEFAULT_PASSIVE_VECTOR_ONLY_MIN_Z_SCORE = 2.85;
 
-const MAX_ADAPTIVE_ALPHA = 0.9;
 const ADAPTIVE_COSINE_FLOOR = 0.2;
-const FULL_VECTOR_SPAN = 0.5;
-const CLEAR_LEXICAL_LEAD = 0.25;
 
 const BM25F_K1 = 1.2;
 const METADATA_WEIGHT = 2;
 const FIELD_B = 0.5;
 const MIN_CORPUS_FOR_STATS = 15;
 const MAD_TO_SIGMA = 1.4826;
-const MIN_LEXICAL_INFO_MASS = 0.1;
 const SCORE_EPSILON = 1e-9;
 const PLAIN_BM25_B = 0.65;
 const PLAIN_BM25_CONTEXT_WEIGHT = 0.25;
@@ -104,9 +100,7 @@ function unwrapIndex<TMeta>(
 }
 
 function smoothedIdf(docCount: number, docFreq: number): number {
-  // Clamp unseen terms to df = 1 so they match a 1-in-N entity instead of exceeding df = 1.
-  const effectiveDf = Math.max(1, docFreq);
-  return Math.log((docCount - effectiveDf + 0.5) / (effectiveDf + 0.5) + 1);
+  return Math.log((docCount - docFreq + 0.5) / (docFreq + 0.5) + 1);
 }
 
 function createField(weight: number, b: number): Bm25Field {
@@ -332,16 +326,8 @@ function computeBm25fScores(
 
   if (totalCoreMass > SCORE_EPSILON) {
     const requiredCoverage = 1 / (Math.max(1, unitCount) + 1);
-    const minInfoMass =
-      n >= MIN_CORPUS_FOR_STATS && totalCoreMass >= MIN_LEXICAL_INFO_MASS
-        ? MIN_LEXICAL_INFO_MASS
-        : 0;
     for (const [docIdx, matchedMass] of matchedCoreMass) {
-      if (
-        matchedMass > SCORE_EPSILON &&
-        matchedMass >= minInfoMass &&
-        matchedMass / totalCoreMass >= requiredCoverage
-      ) {
+      if (matchedMass / totalCoreMass >= requiredCoverage) {
         strongDocIds.add(docIdx);
       }
     }
@@ -458,15 +444,6 @@ function normalizeDbsf(
   return out;
 }
 
-function adaptiveVectorWeight(span: number, lexicalLead: number): number {
-  // Discount the semantic channel only when the cosine tail is narrow AND
-  // the lexical winner is isolated. Squaring keeps the transition gradual.
-  const uncertainty = Math.min(1, Math.max(0, 2 * (1 - span / FULL_VECTOR_SPAN)));
-  const separation = Math.min(1, lexicalLead / CLEAR_LEXICAL_LEAD);
-  return MAX_ADAPTIVE_ALPHA -
-    (MAX_ADAPTIVE_ALPHA - DEFAULT_CONVEX_VECTOR_ALPHA) * uncertainty ** 2 * separation;
-}
-
 function fuseChannelCandidates(args: {
   readonly bm25Top: ReadonlyArray<readonly [number, number]>;
   readonly vecTop: ReadonlyArray<readonly [number, number]>;
@@ -477,7 +454,7 @@ function fuseChannelCandidates(args: {
   readonly strategy: FusionStrategy;
   readonly rrfK: number;
   readonly convexVectorAlpha: number;
-  readonly adaptive: boolean;
+  readonly adaptiveScale?: number;
   readonly exactNames: ReadonlySet<number>;
 }): Map<number, number> {
   const fused = new Map<number, number>();
@@ -509,15 +486,14 @@ function fuseChannelCandidates(args: {
     const maxLex = args.bm25Top.length > 0 ? args.bm25Top[0]![1] : 0;
     const hasLex = maxLex > SCORE_EPSILON;
     const vecFloor = args.vectorFloor;
-    const maxVec =
-      args.vecTop.length > 0 ? args.vecTop[0]![1] : Number.NEGATIVE_INFINITY;
+    const maxVec = args.vecTop[0]?.[1] ?? vecFloor;
     const vecSpan = maxVec - vecFloor;
-    const hasVec = args.vecTop.length > 0 && vecSpan > SCORE_EPSILON;
-    const lexicalLead = hasLex ? 1 - (args.bm25Top[1]?.[1] ?? 0) / maxLex : 0;
-    const weight = args.adaptive
-      ? adaptiveVectorWeight(vecSpan, lexicalLead)
-      : args.convexVectorAlpha;
-    const alpha = hasLex && hasVec ? weight : hasVec ? 1 : 0;
+    const hasVec = vecSpan > SCORE_EPSILON;
+    // Regularize the vector contribution by its observed span. Its slope
+    // D / (D² + scale²) vanishes as D shrinks, even on an exact BM25 tie.
+    const alpha = args.adaptiveScale === undefined
+      ? args.convexVectorAlpha
+      : vecSpan ** 2 / (vecSpan ** 2 + args.adaptiveScale ** 2);
 
     for (const docIdx of args.candidateDocIds) {
       const rawLex = args.bm25Scores.get(docIdx) ?? 0;
@@ -527,8 +503,7 @@ function fuseChannelCandidates(args: {
         hasVec && rawCos !== undefined
           ? Math.min(1, Math.max(0, rawCos - vecFloor) / vecSpan)
           : 0;
-      const lexical = args.adaptive && hasVec ? sLex * sLex : sLex;
-      const score = alpha * sVec + (1 - alpha) * lexical;
+      const score = hasLex && hasVec ? alpha * sVec + (1 - alpha) * sLex : sLex + sVec;
       // Keep exact names in a separate score band without changing the order
       // among multiple records sharing the same name.
       const band = args.exactNames.has(docIdx) ? 2 : 0;
@@ -677,13 +652,12 @@ export function searchHybridIndex<TMeta = unknown>(
     lexicalMode === "hybrid" &&
     options.convexVectorAlpha === undefined &&
     cosines.size > 0;
-  const useAdaptiveFloor =
-    adaptive &&
-    options.minVectorOnlyCosine === undefined &&
-    options.minVectorOnlyZScore === undefined &&
-    robustStats !== null &&
-    robustStats.scale > SCORE_EPSILON;
-  const cosineFloor = useAdaptiveFloor ? ADAPTIVE_COSINE_FLOOR : minVectorOnlyCosine;
+  const adaptiveScale = robustStats !== null && robustStats.scale > SCORE_EPSILON
+    ? ADAPTIVE_COSINE_FLOOR
+    : DEFAULT_ACTIVE_VECTOR_ONLY_MIN_COSINE;
+  const cosineFloor = adaptive && options.minVectorOnlyZScore === undefined
+    ? options.minVectorOnlyCosine ?? adaptiveScale
+    : minVectorOnlyCosine;
   const defaultZ =
     lexicalMode === "hybrid"
       ? DEFAULT_ACTIVE_VECTOR_ONLY_MIN_Z_SCORE
@@ -838,7 +812,7 @@ export function searchHybridIndex<TMeta = unknown>(
     strategy,
     rrfK,
     convexVectorAlpha,
-    adaptive,
+    adaptiveScale: adaptive ? adaptiveScale : undefined,
     exactNames,
   });
 

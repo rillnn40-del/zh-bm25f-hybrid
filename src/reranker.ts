@@ -203,7 +203,8 @@ export function formatRerankDocument(args: {
  * `max(minRelevanceScore, topScore * relativeMinRatio)` and order strictly by raw `score`
  * (or reciprocal Stage-1 rank bonus when `stage1RankBonus: true`). Pass `fusion: "joint"`
  * alongside complete normalized `[0, 1]` `stage1Score` priors to opt into `2 * stage1Score + score`
- * joint ranking; logits always bypass probability gating and fusion.
+ * joint ranking after the same per-item absolute floor. The relative cutoff
+ * uses joint priority in that mode. Logits bypass probability gating and fusion.
  */
 export async function rerankCandidates(args: {
   readonly query: string;
@@ -211,7 +212,7 @@ export async function rerankCandidates(args: {
   readonly topN: number;
   readonly endpoint: RerankEndpointConfig | null;
   readonly timeoutMs?: number;
-  /** Absolute reranker floor for each item in raw mode, or required minimum for at least one candidate in joint mode. */
+  /** Minimum raw probability for every retained item in either fusion mode. */
   readonly minRelevanceScore?: number;
   readonly relativeMinRatio?: number;
   /** Allow verifying a lone candidate (e.g. a vector-only hit susceptible to false positives). */
@@ -357,64 +358,39 @@ export async function rerankCandidates(args: {
       Number.isFinite(args.relativeMinRatio)
         ? Math.max(0, args.relativeMinRatio)
         : DEFAULT_RERANK_RELATIVE_MIN_RATIO;
-    const topScore = Math.max(...bestByIndex.values());
     const joint =
       args.fusion === "joint" &&
       sliced.every(
         ({ stage1Score }) =>
           typeof stage1Score === "number" && stage1Score >= 0 && stage1Score <= 1,
       );
-    if (joint) {
-      // Treat the two first-stage channels together as two votes, and the
-      // cross-encoder as one. Priorities are internal; scores remain raw.
-      const priority = (item: RerankOrderedItem): number =>
-        2 * sliced[item.index]!.stage1Score! + item.score;
-      scored.sort(
-        (a, b) => priority(b) - priority(a) || b.score - a.score || a.index - b.index,
-      );
-      // Only abstain when every candidate falls below minScore; never let a low-r
-      // Stage-1 false positive block a passing candidate or lead ahead of it.
-      const anchor = scored.find((item) => item.score >= minScore);
-      const kept = !anchor
-        ? []
-        : (() => {
-            const anchorPriority = priority(anchor);
-            const cutoff = anchorPriority * relativeRatio;
-            return scored.filter(
-              (item) =>
-                priority(item) >= cutoff &&
-                (item.score >= minScore || priority(item) <= anchorPriority),
-            );
-          })();
-      return {
-        applied: true,
-        items: kept.slice(0, effectiveTopN),
-        degradedReason: null,
-        abstained: kept.length === 0,
-        lowConfidence: kept.length > 0 && anchor!.score < DEFAULT_RERANK_LOW_CONFIDENCE_CEILING,
-        filteredOutCount: scored.length - kept.length,
-      };
-    }
-    const cutoff = Math.max(minScore, topScore * relativeRatio);
-    const kept = scored.filter((item) => item.score >= cutoff);
+    // Filter before computing the relative reference. A rejected prior can
+    // neither displace a passing candidate nor re-enter at the tail.
+    const eligible = scored.filter((item) => item.score >= minScore);
+    const priority = (item: RerankOrderedItem): number =>
+      joint ? 2 * sliced[item.index]!.stage1Score! + item.score : item.score;
+    eligible.sort(
+      (a, b) => priority(b) - priority(a) || b.score - a.score || a.index - b.index,
+    );
+    const first = eligible[0];
+    const cutoff = first ? priority(first) * relativeRatio : 0;
+    const kept = eligible.filter((item) => priority(item) >= cutoff);
 
-    if (args.stage1RankBonus === true) {
+    if (!joint && args.stage1RankBonus === true) {
       // Optional reciprocal-rank bonus only among survivors so it never revives
       // rejected items or alters abstention, confidence, or reported scores.
-      const priority = (item: RerankOrderedItem): number =>
+      const withBonus = (item: RerankOrderedItem): number =>
         item.score * (1 + 1 / (item.index + 1));
       kept.sort(
         (a, b) =>
-          priority(b) - priority(a) || b.score - a.score || a.index - b.index,
+          withBonus(b) - withBonus(a) || b.score - a.score || a.index - b.index,
       );
-    } else {
-      kept.sort((a, b) => b.score - a.score || a.index - b.index);
     }
 
     const filteredOutCount = scored.length - kept.length;
     const abstained = kept.length === 0;
     const lowConfidence =
-      kept.length > 0 && topScore < DEFAULT_RERANK_LOW_CONFIDENCE_CEILING;
+      !abstained && first !== undefined && first.score < DEFAULT_RERANK_LOW_CONFIDENCE_CEILING;
 
     return {
       applied: true,

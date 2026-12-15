@@ -228,13 +228,13 @@ function scoredRequest(
   };
 }
 
-test("uses normalized stage-one evidence to retain corroborated tail results and ignores stage1Score by default", async () => {
+test("joint order respects the absolute floor and raw mode ignores stage1Score by default", async () => {
   const args = scoredRequest([0.6, 0.85, 0.03, 0.01], [1, 0.8, 0.7, 0]);
   const res = await rerankCandidates(args);
   assert.deepEqual(res.items.map((item) => [item.id, item.score]), [
-    ["0", 0.6], ["1", 0.85], ["2", 0.03],
+    ["0", 0.6], ["1", 0.85],
   ]);
-  assert.equal(res.filteredOutCount, 1);
+  assert.equal(res.filteredOutCount, 2);
   assert.equal(res.lowConfidence, false);
   const defaultRaw = await rerankCandidates(
     scoredRequest([0.6, 0.85, 0.03, 0.01], [1, 0.8, 0.7, 0], "raw"),
@@ -242,6 +242,20 @@ test("uses normalized stage-one evidence to retain corroborated tail results and
   assert.deepEqual(defaultRaw.items.map((item) => item.id), ["1", "0"]);
   const omittedFusion = await rerankCandidates({ ...args, fusion: undefined });
   assert.deepEqual(omittedFusion.items.map((item) => item.id), ["1", "0"]);
+});
+
+test("a high prior cannot rescue a sub-floor tail or hide the first passing result", async () => {
+  for (const fusion of ["joint", "raw"] as const) {
+    const result = await rerankCandidates({
+      ...scoredRequest([0.19, 0.2, 0.18, 0.4], [1, 0.9, 0.85, 0.1], fusion),
+      minRelevanceScore: 0.2,
+      relativeMinRatio: 0,
+    });
+    assert.equal(result.abstained, false);
+    assert.equal(result.filteredOutCount, 2);
+    assert.deepEqual(result.items.map((h) => h.id), fusion === "joint" ? ["1", "3"] : ["3", "1"]);
+    assert.equal(result.lowConfidence, fusion === "joint");
+  }
 });
 
 test("rejects weak evidence only when every candidate falls below floor and supports retrieval without abstention", async () => {

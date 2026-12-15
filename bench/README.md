@@ -25,12 +25,13 @@ npm run bench:prepare
 - 无答案查询的统一构造：抽出查询 → 把它们的全部相关文档从语料删掉 → `relevant: []`、`bucket: "negative"`。manifest 里注明了“近重复段落可能让少量负例仍可答”的噪声。
 - 种子固定；每个 manifest 记录上游 revision、种子、行数和每个文件的 SHA-256。上游数据一改，哈希就会变，不会悄悄换数据。
 
-## 三套数据的用途与纪律
+## 数据集的用途与纪律
 
 | split | 能看什么 | 用途 |
 |---|---|---|
 | `dev` | 汇总表 + `--show-failures` 的逐条明细（查询、期望 ID、实际前 10 名） | 日常开发、定位错例 |
-| `val` | **只看汇总表** | 判断改动是否真的更好。`--show-failures` 直接报错退出，结果 JSON 只留逐查询 RR 数值（供配对检验），不写查询文本与排名 |
+| `val` | **只看汇总与配对检验** | 判断改动是否真的更好。`--show-failures` 直接报错退出，结果 JSON 保留逐查询数值，不写查询文本与排名 |
+| `oov` | 汇总与分桶指标 | 核对专名、混排型号和空正文别名的召回 |
 | `sealed` | 只看汇总表 | 只在发版前跑一次。**一旦看过错例就视为污染**，该封存集降级为 val，用新种子重抽 `sealed-v2` |
 
 纪律由代码强制执行（`bench/run.ts` 的 `parseArgs`），不是靠自觉：
@@ -58,7 +59,17 @@ npm run bench:rerank-cache -- --split dev,val --embed-model Qwen/Qwen3-Embedding
 npm run bench -- --split val --engines all-hybrid
 ```
 
-默认混合评测使用自适应 RSF，重排时把每条候选的归一化 RSF 分数作为 `stage1Score` 传入。重排适配器只重放本地分数，若缺少候选分数，在进入线上容错逻辑前直接报错。阶段一返回的前 40 条应在缓存的两路前 40 名并集内。重排延迟不包含远程请求及模型推理。
+### 复现库内模式对照
+
+已有向量与重排缓存时可直接运行以下命令。两个重排入口共用相同的一阶段检索和缓存。库默认使用原始模式，对应 `zhbm25f:hybrid+raw`。评测入口 `zhbm25f:hybrid+rerank` 沿用原约定，在默认 RSF 下显式传入 `fusion: "joint"` 和 `stage1Score`。未改变 `all-hybrid` 的成员。
+
+```powershell
+npm run bench -- --split val --engines "zhbm25f,zhbm25f:hybrid,zhbm25f:hybrid+raw,zhbm25f:hybrid+rerank" --compare zhbm25f:hybrid+rerank zhbm25f:hybrid+raw
+```
+
+`--compare A B` 以查询 ID 配对，报告正例的 ΔR@10 与 ΔMRR@10（A 减 B）、双侧符号检验与 95% 配对 bootstrap 区间。复现 [runs.log](./runs.log) 时保持默认返回上限 10。跨版本可将引擎名写成 `zhbm25f:hybrid@<另一份 src/index.ts 的绝对路径>`。同一条命令的调参选项对所有引擎生效，比较不同参数时需分开跑并保存各自的结果。
+
+重排适配器只重放本地分数，缺分时在进入线上容错逻辑前直接报错。阶段一返回的前 40 条应在缓存的两路前 40 名并集内。重排延迟不包含远程请求及模型推理。
 
 - 开发迭代可追加 `--fast`，只跑一轮且不预热，结果写入 `bench/results/fast/<split>/`。正式对照请去掉此参数，保留三轮预热和五轮计时。
 - `--alpha 0.2` 使用固定线性权重。`--stage1-bonus` 选择原有名次加权规则，跳过联合重排。

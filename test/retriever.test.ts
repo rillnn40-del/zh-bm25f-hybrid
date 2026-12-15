@@ -215,21 +215,24 @@ test("allows a shared alias to stand alone even when its IDF is very small", () 
   assert.equal(searchHybridIndex(index, { queryText: "灯塔 孤星" }).bm25HitCount, 0);
 });
 
-test("counts unseen words clamped at df=1 in the coverage denominator and rejects high-df glue seams", () => {
+test("unseen words use smoothed df=0 without adding phantom score terms", () => {
   const docs = Array.from({ length: 15 }, (_, i) => ({
     id: String(i),
-    text: i < 5 ? "harbor" : "inland",
+    text: i < 4 ? "harbor" : "inland",
   }));
-  // Unseen words weigh as df=1 rather than exceeding a unique 1-in-N entity,
-  // still blocking high-df single-term coincidences (5/15 < 1/3 share of 1+missing).
+  // For two units, 2 log(16/4.5) exceeds log(16/1.5) but not log(16/0.5).
   const queryText = "harbor unknown";
   assert.deepEqual(scorePlainDocumentsBm25({ docs, queryText }), []);
   const index = buildHybridIndex(docs.map(({ id, text }) => ({ id, content: text })));
   const result = searchHybridIndex(index, { queryText });
   assert.equal(result.bm25HitCount, 0);
   assert.equal(result.queryTermIdfs.has("w:unknown"), false);
-  assert.equal(searchHybridIndex(index, { queryText: "harbor" }).bm25HitCount, 5);
+  assert.equal(searchHybridIndex(index, { queryText: "harbor" }).bm25HitCount, 4);
+  const unique = docs.map((doc, i) => i === 4 ? { ...doc, text: "unknown" } : doc);
+  assert.equal(scorePlainDocumentsBm25({ docs: unique, queryText }).length, 5);
+});
 
+test("a high-frequency seam alone cannot cover a missing dictionary word", () => {
   const glueDocs = [
     ...Array.from({ length: 30 }, (_, i) => ({
       id: `bg_${i}`,
@@ -452,7 +455,7 @@ test("the lower adaptive floor requires a measurable background and respects cal
   assert.deepEqual(searchDocuments(flat, opts).hits, []);
 });
 
-test("narrow semantic spread lets a decisive lexical result outrank a weak vector leader", () => {
+test("a narrow semantic spread lets a decisive lexical result outrank a weak vector leader", () => {
   const index = buildHybridIndex([
     { id: "lex", title: "dock", content: "harbor", embedding: [0, 1] },
     { id: "sem", title: "ship", embedding: [0.25, Math.sqrt(1 - 0.25 ** 2)] },
@@ -462,5 +465,70 @@ test("narrow semantic spread lets a decisive lexical result outrank a weak vecto
   };
   const result = searchHybridIndex(index, opts);
   assert.deepEqual(result.hits.map((hit) => hit.id), ["lex", "sem"]);
-  assert.ok(Math.abs(result.hits[0]!.score - 0.8) < 1e-6);
+  assert.ok(Math.abs(result.hits[0]!.score - 0.38 ** 2 / (0.25 ** 2 + 0.38 ** 2)) < 1e-6);
+});
+
+test("a narrow cosine tail cannot displace nearly tied lexical leaders", () => {
+  const vector = (cos: number) => [cos, Math.sqrt(1 - cos ** 2)];
+  const docs = [
+    { id: "first", content: "amber cedar harbor mist", embedding: vector(0.51) },
+    { id: "second", content: "amber cedar harbor mist extra", embedding: vector(0.50) },
+    ...Array.from({ length: 32 }, (_, i) => ({
+      id: "generic-" + i, content: "harbor mist", embedding: vector(0.54 - i / 2000),
+    })),
+    ...Array.from({ length: 100 }, (_, i) => ({
+      id: "background-" + i, content: "forest mountain river meadow", embedding: vector(0.47 + (i % 10) / 500),
+    })),
+  ];
+  const index = buildHybridIndex(docs);
+  for (const queryText of ["amber cedar harbor mist", "amber harbor"]) {
+    const lexical = searchHybridIndex(index, { queryText }).hits;
+    assert.ok(lexical[1]!.bm25Score / lexical[0]!.bm25Score > 0.9);
+    const result = searchHybridIndex(index, { queryText, queryEmbedding: { vector: [1, 0] } });
+    assert.deepEqual(result.hits.slice(0, 2).map((h) => h.id), ["first", "second"]);
+    assert.ok(result.hits.every((h) => h.score >= 0 && h.score <= 1));
+  }
+});
+
+test("the influence of a vanishing cosine span tends to zero even on a lexical tie", () => {
+  const scoreGap = (delta: number) => {
+    const docs = Array.from({ length: 21 }, (_, i) => {
+      const cos = 0.5 + (i === 0 ? delta : 0);
+      return { id: String(i), content: "same", embedding: [cos, Math.sqrt(1 - cos ** 2)] };
+    });
+    const { hits } = searchDocuments(docs, {
+      queryText: "same", queryEmbedding: { vector: [1, 0] },
+    });
+    return hits[0]!.score - hits[1]!.score;
+  };
+  assert.ok(scoreGap(0.001) < 0.001);
+  assert.ok(scoreGap(0.1) > scoreGap(0.001));
+});
+
+test("tied Chinese hits survive a narrow tail of generic matches for long and short queries", () => {
+  const vector = (cos: number) => [cos, Math.sqrt(1 - cos * cos)];
+  const index = buildHybridIndex([
+    { id: "a", content: "松树 银杏 湖畔 山谷", embedding: vector(0.513) },
+    { id: "b", content: "松树 银杏 湖畔 山谷", embedding: vector(0.505) },
+    ...Array.from({ length: 32 }, (_, i) => ({
+      id: `generic-${i}`,
+      content: "湖畔 山谷",
+      embedding: vector(0.5442 - i * 0.0002),
+    })),
+    ...Array.from({ length: 860 }, (_, i) => ({
+      id: `background-${i}`,
+      content: "茶馆 花园 街道 广场",
+      embedding: vector(0.4815 + (i % 3 - 1) * 0.004),
+    })),
+  ]);
+  for (const queryText of ["松树 银杏 湖畔 山谷", "松树 湖畔"]) {
+    const { hits } = searchHybridIndex(index, {
+      queryText, queryEmbedding: { vector: [1, 0] }, limit: 40,
+    });
+    assert.deepEqual(hits.slice(0, 2).map((h) => h.id), ["a", "b"]);
+    assert.equal(hits[0]!.bm25Score, hits[1]!.bm25Score);
+    const span = 0.5442 - 0.4815;
+    const alpha = span ** 2 / (span ** 2 + 0.2 ** 2);
+    assert.ok(Math.abs(hits[0]!.score - (1 - alpha + alpha * (0.513 - 0.4815) / span)) < 1e-6);
+  }
 });

@@ -12,20 +12,23 @@
 
 1. **零词典分词 + 双字兜底**：直接调用 JS 运行时内置的 `Intl.Segmenter("zh-CN")` 切分中文词与英文词，同时对汉字连续片段切出二元组（bigram）。已知多字词与其内部二元组**共享 1.0 单位权重**，既能召回词典里没有的生僻词和虚构专名，又不会让长词靠内部重叠反复刷高分。
 2. **多字段 BM25F + 覆盖率门控**：分别统计 `title`、`aliases`、`summary`、`content` 四个字段（元数据与正文权重 `2:1`），先按各自字段长度归一、再相加做饱和处理；查询包含多个信息单元时，要求命中足够的查询权重才能独立触发词面召回，减少单个常见字擦边误中。支持只有标题和别名、正文为空的术语表条目。
-3. **可选精确余弦与自适应融合**。提供向量后，词面与向量各自选取候选。默认 RSF 根据向量和背景的分差、词面前两名的分差调整权重，优先保留完整标题或别名命中。也可指定固定权重，或选择 `rrf` 与 `dbsf`。
+3. **可选精确余弦与自适应融合**。词面和向量各自选取候选。默认 RSF 根据最高余弦与背景的差距分配权重。差距越小，向量对排序的影响越弱，即使多个词面强匹配几乎并列也一样。完整标题和独立别名命中享有排序优先级。也可指定固定权重或选择 `rrf`、`dbsf`。
 4. **片段提取与 Fail-Open 重排**：全文线性扫描出包含最多不重复高权重查询词的原文窗口（KWIC）；调用兼容 OpenAI / Cohere / SiliconFlow 格式的 `POST /rerank` 接口时，自动打包标题、别名、摘要与正文片段（上限 650 码点），并在超时或异常时平滑回退到一阶段排序。
 
-## 实测表现
+## 0.3.2 自测效果
 
-在纯词法模式（`queryEmbedding: null`，默认参数，Node `v22.23.5` / ICU `78.3`）下：
+2026-12-15 在同一台 Windows 主机上运行库内四种模式。验证集 `val` 包含 4,008 篇文档、150 条百科问答、200 条多相关网页问答和 80 条无答案查询。前四项指标只统计 350 条正例。误召回率是无答案查询中仍返回至少一条结果的比例。
 
-| 测试集 | 规模 | Recall@5 | Recall@10 | MRR@10 | nDCG@10 | 建索引 | 查询延迟 (P50 / P95) |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `CMRC 2018 dev` + `C-MTEB/DuRetrieval`（混合验证集） | `4,008` 篇 / `350` 题 | `0.8497` | `0.9122` | `0.9522` | `0.9125` | `2213 ms` | `0.87 ms` / `2.10 ms` |
-| `C-MTEB/T2Retrieval`（抽样网页检索集） | `3,000` 篇 / `200` 题 | `0.6908` | `0.7835` | `0.9131` | `0.8128` | `3253 ms` | `1.21 ms` / `3.49 ms` |
+| 本库模式 | R@5 | R@10 | MRR@10 | nDCG@10 | 误召回 | 本地 P50 / P95（ms） |
+|---|---:|---:|---:|---:|---:|---:|
+| 纯词法 BM25F | 0.8497 | 0.9122 | 0.9522 | 0.9125 | 78/80（97.5%） | 0.82 / 1.93 |
+| 默认混合 RSF | 0.9267 | 0.9801 | 0.9896 | 0.9863 | 80/80（100%） | 13.01 / 14.87 |
+| 混合＋原始重排（默认 `raw`） | 0.9028 | 0.9472 | 0.9857 | 0.9642 | 24/80（30%） | 14.92 / 18.17 |
+| 混合＋联合重排（显式 `joint`） | 0.9083 | 0.9518 | 0.9857 | 0.9683 | 24/80（30%） | 15.34 / 17.69 |
 
-- 查询均为纯内存倒排扫描，实测单次查询约 **1 ms** 左右。
-- 纯词法通道主要保证“搜得到、排得准”；如果业务需要识别“语料里根本没有答案”的问句并拒答，请叠加向量相似度或使用 `rerankCandidates` 的置信下限过滤。
+测试使用 Node 22.23.5、ICU 78.3 和本地缓存的 Qwen3-Embedding-4B（2,560 维）及 Qwen3-Reranker-4B 分数。每种模式预热 3 轮、计时 5 轮。重排最多接收前 40 篇，最终返回最多 10 篇。**延迟不含建索引、生成向量、网络或模型推理**，不能据此设置云端超时。
+
+本次测试中，直接混合检索的召回最高，但 80 条负例都有返回。需要限制无答案查询时，可加入重排并检查拒答与降级状态。结果会随语料和模型变化。
 
 ## 安装与环境要求
 
@@ -81,10 +84,12 @@ import {
   searchHybridIndex,
 } from "zh-bm25f-hybrid";
 
-// 混合检索：同时传入向量（也支持 vectorMap 零拷贝传 Float32Array）与必含词过滤
+// queryVec 和 docVectors 由调用方用同一模型生成，docVectors 按文档 id 索引。
 const stage1 = searchHybridIndex(index, {
   queryText: "潮汐观测设备",
   queryEmbedding: { model: "bge-m3", vector: queryVec },
+  vectorMap: docVectors,
+  vectorMapModel: "bge-m3",
   mustInclude: ["黄铜"],
   limit: 20,
 });
@@ -110,13 +115,29 @@ const stage2 = await rerankCandidates({
     model: "bge-reranker-v2-m3",
     apiKey: process.env.RERANK_API_KEY,
   },
-  // 超时/报错/未配置时会自动退回一阶段排序；需要自定义网络防线时可传 fetchImpl
+  // 可按服务实测延迟与调用方等待预算覆盖默认值，例如 timeoutMs: 6000
 });
+
+if (stage2.degradedReason !== null) {
+  console.warn("重排未应用", stage2.degradedReason);
+  // items 为一阶段回退结果。自动注入场景可选择跳过。
+} else if (stage2.abstained) {
+  console.info("重排已执行，未找到过线候选");
+} else {
+  console.log(stage2.items, stage2.lowConfidence);
+}
 ```
+
+### 超时与降级
+
+默认 `timeoutMs` 为 **3,500 ms**，不重试。云端 8B 模型一次重排 40 篇时，若常态已在 2.6–3.5 秒或更久，网络和排队都可能触发超时。可按端到端 P95 和业务等待预算调整 `timeoutMs`，或减少送入重排的候选数。自定义 `fetchImpl` 需响应传入的 `AbortSignal`。
+
+优先检查 `degradedReason`。超时为 `timeout`，请求失败为 `upstream_error`，还可能是 `unconfigured`、`too_few_candidates`、`aborted` 或 `invalid_response`。降级时 `applied` 为 `false`，回退项的 `score: 0` 只是占位值。仅有一条候选时默认跳过重排，如需核验请传 `verifySingleCandidate: true`。
 
 ## 适用范围与注意事项
 
-- **兼容性**。显式指定 `convexVectorAlpha: 0.2` 可使用旧的固定线性权重。重排默认走原始分数模式（`fusion: "raw"`），需要联合重排时请显式传 `fusion: "joint"` 并为每条候选传入归一化 RSF `stage1Score`。联合模式仅在所有候选均低于 `minRelevanceScore` 时拒答，返回的 `score` 仍为模型原始值。
+- **固定权重**。显式传入 `convexVectorAlpha: 0.2` 可固定向量占比为 20%，同时关闭自适应权重和完整名称优先。
+- **重排过滤**。模型分数全在 `[0,1]` 内时，两种模式都逐条应用 `minRelevanceScore`（默认 0.15），再按各自的排序分应用相对门槛。联合模式需显式传 `fusion: "joint"` 和完整的 RSF `stage1Score`。返回的 `score` 始终保留模型原值，请保留 `items` 顺序。包含区间外分数时直接按原始分排序。
 - **规模定位**：专为**几十到几千条**文本在内存里做精确计算而设计；数十万篇以上文档建议改用磁盘索引或专用搜索引擎。
 - **语言范围**：针对**中文与中英混合语料**设计与评测，未对日语和韩语做专项适配。
 - **ICU 版本**：分词边界依赖运行环境内置的 `Intl.Segmenter("zh-CN")`，不同 Node / 浏览器大版本的切词细节可能略有差异；目前索引纯内存构建，不序列化到磁盘。
@@ -135,16 +156,16 @@ const stage2 = await rerankCandidates({
 | `rerankWithLocalOverlap(query, candidates, topN)` | 无网络依赖的本地词面重叠重排（适合测试与离线回退） |
 | `tokenizeQuery(text, includeZhSubgrams?)` | 暴露内置中文分词 + 汉字二元组切分结果 |
 
-完整公式与边界说明见 [docs/ALGORITHM.md](./docs/ALGORITHM.md)；评测基准与复现脚本见 [bench/README.md](./bench/README.md)。
+完整公式与边界说明见 [docs/ALGORITHM.md](./docs/ALGORITHM.md)。源码仓库的 `bench/README.md` 和 `bench/runs.log` 提供评测流程与配对检验记录。
 
 ## 本地开发与验证
 
 ```bash
 npm install
-npm run check      # 类型检查 + 编译 + 29 项单元测试 + bench 类型检查
+npm run check      # 类型检查、构建、单元测试和评测脚本类型检查
 npm run demo       # 运行内置微型语料演示
-npm run bench:prepare
-npm run bench -- --split val --engines all
+# 准备好验证集及两个模型的离线缓存后复跑自测
+npm run bench -- --split val --engines zhbm25f,zhbm25f:hybrid,zhbm25f:hybrid+raw,zhbm25f:hybrid+rerank
 ```
 
 ## License

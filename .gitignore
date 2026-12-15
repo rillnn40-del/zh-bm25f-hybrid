@@ -5,6 +5,7 @@ coverage/
 .env.*
 !.env.example
 *.log
+!bench/runs.log
 .DS_Store
 Thumbs.db
 
