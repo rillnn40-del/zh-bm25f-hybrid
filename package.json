@@ -1,6 +1,6 @@
 {
   "name": "zh-bm25f-hybrid",
-  "version": "0.3.2",
+  "version": "0.3.1",
   "description": "Zero-dependency TypeScript hybrid retrieval engine for Chinese and bilingual text: Okapi BM25F, robust median/MAD vector gating, O(N) difference-array KWIC snippets, and fail-open rerank fusion.",
   "type": "module",
   "license": "MIT",
